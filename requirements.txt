@@ -1,0 +1,8 @@
+numpy
+scipy
+pandas
+matplotlib
+qiskit
+ipykernel
+pylatexenc
+LogicalQ
