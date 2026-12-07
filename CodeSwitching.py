@@ -109,8 +109,6 @@ class LogicalCircuit(QuantumCircuit):
         elif self.active_code == "steane":
             CXL_gate, CYL_gate, CZL_gate = self.steane_XL.control(1), self.steane_YL.control(1), self.steane_ZL.control(1)
             qubit_map = self.steane_qubit_map
-        else:
-            raise ValueError("Not a valid code name")
 
         super().h(self.areg[0])
         if basis == "Z":
@@ -219,8 +217,6 @@ class LogicalCircuit(QuantumCircuit):
             X_gate, qubit_map = self.tot_XL, self.tot_qubit_map
         elif self.active_code == "steane":
             X_gate, qubit_map = self.steane_XL, self.steane_qubit_map
-        else:
-            raise ValueError("Not a valid code name")
 
         self.append(X_gate, qubit_map)
         self.barrier()
@@ -232,8 +228,6 @@ class LogicalCircuit(QuantumCircuit):
             Y_gate, qubit_map = self.tot_YL, self.tot_qubit_map
         elif self.active_code == "steane":
             Y_gate, qubit_map = self.steane_YL, self.steane_qubit_map
-        else:
-            raise ValueError("Not a valid code name")
 
         self.append(Y_gate, qubit_map)
         self.barrier()
@@ -245,18 +239,19 @@ class LogicalCircuit(QuantumCircuit):
             Z_gate, qubit_map = self.tot_ZL, self.tot_qubit_map
         elif self.active_code == "steane":
             Z_gate, qubit_map = self.steane_ZL, self.steane_qubit_map
-        else:
-            raise ValueError("Not a valid code name")
 
         self.append(Z_gate, qubit_map)
         self.barrier()
 
-    def h(self):
-        if self.active_code != "steane":
-            raise ValueError("Currently in wrong active code for this operation")
+    def h(self, stay_in_steane=True):
+        if self.active_code == "ten_one_two":
+            self.switch_tot_to_steane()
         
         super().h(self.qreg[:7])
         self.barrier()
+
+        if not stay_in_steane:
+            self.switch_steane_to_tot()
 
     def s(self):
         if self.active_code == "steane":
@@ -301,4 +296,44 @@ class LogicalCircuit(QuantumCircuit):
         if not stay_in_tot:
             self.switch_tot_to_steane()
             self.barrier()
+
+    def sqrt_x(self, stay_in_steane=True):
+        self.h()
+        self.s()
+        self.h(stay_in_steane=stay_in_steane)
+
+    def sqrt_y(self, stay_in_steane=True):
+        if self.active_code == "ten_one_two":
+            self.switch_tot_to_steane()
+        self.z()
+        self.h(stay_in_steane=stay_in_steane)
+
+
+
+    def gate_sequence(self, gates):
+        for gate in gates:
+            gate = gate.lower()
+            match gate:
+                case 'x':
+                    self.x()
+                case 'x':
+                    self.y()
+                case 'z':
+                    self.z()
+                case 'h':
+                    self.h()
+                case 's':
+                    self.s()
+                case 'sdg':
+                    self.sdg()
+                case 't':
+                    self.t()
+                case 'tdg':
+                    self.tdg()
+                case 'sqrt_x':
+                    self.sqrt_x()
+                case 'sqrt_y':
+                    self.sqrt_y()
+                case _:
+                    raise ValueError(f"({gate}) is not a supported operation")
     
