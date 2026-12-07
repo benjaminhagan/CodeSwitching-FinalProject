@@ -100,16 +100,13 @@ class LogicalCircuit(QuantumCircuit):
 
         return expected_syndrome
 
-    def logical_measure(self, code_name=None, basis="Z"):
-        if code_name == None:
-            code_name = self.active_code
-
+    def logical_measure(self, basis="Z"):
         CXL_gate, CYL_gate, CZL_gate, qubit_map = None, None, None, None
 
-        if code_name == "tot" or code_name == "ten_one_two":
+        if self.active_code == "ten_one_two":
             CXL_gate, CYL_gate, CZL_gate = self.tot_XL.control(1), self.tot_YL.control(1), self.tot_ZL.control(1)
             qubit_map = self.tot_qubit_map
-        elif code_name == "steane":
+        elif self.active_code == "steane":
             CXL_gate, CYL_gate, CZL_gate = self.steane_XL.control(1), self.steane_YL.control(1), self.steane_ZL.control(1)
             qubit_map = self.steane_qubit_map
         else:
@@ -215,12 +212,12 @@ class LogicalCircuit(QuantumCircuit):
 
     ##### Logical Gates
 
-    def x(self, code_name="steane"):
+    def x(self):
         X_gate, qubit_map = None, None
 
-        if code_name == "tot" or code_name == "ten_one_two":
+        if self.active_code == "ten_one_two":
             X_gate, qubit_map = self.tot_XL, self.tot_qubit_map
-        elif code_name == "steane":
+        elif self.active_code == "steane":
             X_gate, qubit_map = self.steane_XL, self.steane_qubit_map
         else:
             raise ValueError("Not a valid code name")
@@ -228,12 +225,12 @@ class LogicalCircuit(QuantumCircuit):
         self.append(X_gate, qubit_map)
         self.barrier()
 
-    def y(self, code_name="steane"):
+    def y(self):
         Y_gate, qubit_map = None, None
 
-        if code_name == "tot" or code_name == "ten_one_two":
+        if self.active_code == "ten_one_two":
             Y_gate, qubit_map = self.tot_YL, self.tot_qubit_map
-        elif code_name == "steane":
+        elif self.active_code == "steane":
             Y_gate, qubit_map = self.steane_YL, self.steane_qubit_map
         else:
             raise ValueError("Not a valid code name")
@@ -241,12 +238,12 @@ class LogicalCircuit(QuantumCircuit):
         self.append(Y_gate, qubit_map)
         self.barrier()
 
-    def z(self, code_name="steane"):
+    def z(self):
         Z_gate, qubit_map = None, None
 
-        if code_name == "tot" or code_name == "ten_one_two":
+        if self.active_code == "ten_one_two":
             Z_gate, qubit_map = self.tot_ZL, self.tot_qubit_map
-        elif code_name == "steane":
+        elif self.active_code == "steane":
             Z_gate, qubit_map = self.steane_ZL, self.steane_qubit_map
         else:
             raise ValueError("Not a valid code name")
@@ -262,20 +259,24 @@ class LogicalCircuit(QuantumCircuit):
         self.barrier()
 
     def s(self):
-        if self.active_code != "steane":
-            raise ValueError("Currently in wrong active code for this operation")
+        if self.active_code == "steane":
+            super().sdg(self.qreg[:7])
+        elif self.active_code == "ten_one_two":
+            super().s(self.qreg[[0, 2, 4, 6]])
+            super().sdg(self.qreg[[1, 3, 5]])
 
-        super().sdg(self.qreg[:7])
         self.barrier()
 
     def sdg(self):
-        if self.active_code != "steane":
-            raise ValueError("Currently in wrong active code for this operation")
-
-        super().s(self.qreg[:7])
+        if self.active_code == "steane":
+            super().s(self.qreg[:7])
+        elif self.active_code == "ten_one_two":
+            super().sdg(self.qreg[[0, 2, 4, 6]])
+            super().s(self.qreg[[1, 3, 5]])
+        
         self.barrier()
 
-    def t(self):
+    def t(self, stay_in_tot=False):
         if self.active_code == "steane":
             self.switch_steane_to_tot()
 
@@ -284,11 +285,11 @@ class LogicalCircuit(QuantumCircuit):
         super().ccz(self.qreg[7], self.qreg[8], self.qreg[9])
 
         self.barrier()
-        self.switch_tot_to_steane()
-        self.barrier()
-        self.active_code = "steane"
+        if not stay_in_tot:
+            self.switch_tot_to_steane()
+            self.barrier()
 
-    def tdg(self):
+    def tdg(self, stay_in_tot=False):
         if self.active_code == "steane":
             self.switch_steane_to_tot()
 
@@ -297,7 +298,7 @@ class LogicalCircuit(QuantumCircuit):
         super().ccz(self.qreg[7], self.qreg[8], self.qreg[9])
 
         self.barrier()
-        self.switch_tot_to_steane()
-        self.barrier()
-        self.active_code = "steane"
+        if not stay_in_tot:
+            self.switch_tot_to_steane()
+            self.barrier()
     
