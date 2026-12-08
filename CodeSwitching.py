@@ -351,29 +351,37 @@ class LogicalCircuit(QuantumCircuit):
 
 
 
-    def get_logical_counts(self, counts: dict, with_decoding=False, measurement_basis='Z', max_weight_decoding=None):
+    def get_logical_counts(self, counts: dict, decoding_type=None, measurement_basis='Z', max_weight_decoding=None):
         logical_counts = {'0': 0, '1': 0}
 
+        #Decodes based on parity matrix and number of qubits in code
         def decode(n=7, H=None):
-            if H is not None:
+            if decoding_type == "correct":
                 lookup_table = generate_readout_lookup_table(H, max_weight=max_weight_decoding)
+
             for bitstring in counts.keys():
                 bit_array = np.array(list(bitstring[::-1]), dtype=int)[:n]
     
-                if H is not None:
+                if decoding_type is not None:
                     syndrome = H @ bit_array % 2
-                    error = lookup_table[tuple(syndrome)]
-                    bit_array += error
+                    if decoding_type == "detect":
+                        if np.any(syndrome):
+                            continue
+                    elif decoding_type == "correct":
+                        error = lookup_table.get(tuple(syndrome))
+                        if error is None:
+                            continue
+                        bit_array ^= error
 
                 parity = np.sum(bit_array[:7]) % 2
                 logical_counts[str(parity)] += counts[bitstring]
 
-        if not with_decoding:
+        #Selects args to pass to decoding function
+        if decoding_type is None:
             decode()
-
-        elif with_decoding:
+        else:
             if self.active_code == "steane":
-                H = self.steane_G[0][np.any(self.steane_G[0], axis=1)]
+                H = self.steane_G[0][np.any(self.steane_G[0], axis=1)] #Same parity check matrix for every measurement basis
                 decode(n=7, H=H)
 
             elif self.active_code == "ten_one_two":
@@ -382,8 +390,8 @@ class LogicalCircuit(QuantumCircuit):
                         H = self.tot_G[0][np.any(self.tot_G[0], axis=1)]
                     case 'Z':
                         H = self.tot_G[1][np.any(self.tot_G[1], axis=1)]
-                    case _:
-                        H = None
+                    case 'Y':
+                        H = np.zeros((0, 10), dtype=int) #No purely Y stabilizers
 
                 decode(n=10, H=H)
 
