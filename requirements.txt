@@ -6,3 +6,5 @@ qiskit
 ipykernel
 pylatexenc
 LogicalQ
+qiskit-aer
+qiskit-ibm-runtime

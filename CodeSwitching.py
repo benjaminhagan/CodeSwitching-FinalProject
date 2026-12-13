@@ -1,11 +1,10 @@
 import numpy as np
 
 from qiskit import QuantumRegister, AncillaRegister, ClassicalRegister, QuantumCircuit
-from qiskit.quantum_info import Pauli
 #from LogicalQ.LogicalGeneral import LogicalCircuitGeneral as LC
 from LogicalGeneral import LogicalCircuitGeneral as CodeGenerator
 import Library as Lib
-from MWDecoder import generate_quantum_lookup_table, generate_readout_lookup_table
+from MWDecoder import generate_readout_lookup_table, decode_readout
 
 
 class LogicalCircuit(QuantumCircuit):
@@ -48,10 +47,6 @@ class LogicalCircuit(QuantumCircuit):
         self.active_code = None
 
     def encode(self, code_name="steane", initial_state=0):
-        encoding_gate = None
-        qubit_map = None
-        XL_gate = None
-
         if code_name == "tot" or code_name == "ten_one_two":
             self.active_code = "ten_one_two"
             encoding_gate, qubit_map, XL_gate = self.tot_enc_gate, self.tot_qubit_map, self.tot_XL
@@ -101,30 +96,9 @@ class LogicalCircuit(QuantumCircuit):
 
         return expected_syndrome
 
-    # def logical_measure(self, basis="Z"):
-    #     CXL_gate, CYL_gate, CZL_gate, qubit_map = None, None, None, None
-
-    #     if self.active_code == "ten_one_two":
-    #         CXL_gate, CYL_gate, CZL_gate = self.tot_XL.control(1), self.tot_YL.control(1), self.tot_ZL.control(1)
-    #         qubit_map = self.tot_qubit_map
-    #     elif self.active_code == "steane":
-    #         CXL_gate, CYL_gate, CZL_gate = self.steane_XL.control(1), self.steane_YL.control(1), self.steane_ZL.control(1)
-    #         qubit_map = self.steane_qubit_map
-
-    #     super().h(self.areg[0])
-    #     if basis == "Z":
-    #         self.append(CZL_gate, [self.areg[0]] + qubit_map)
-    #     if basis == "X":
-    #         self.append(CXL_gate, [self.areg[0]] + qubit_map)
-    #     if basis == "Y":
-    #         self.append(CYL_gate, [self.areg[0]] + qubit_map)
-    #     super().h(self.areg[0])
-
-    #     self.measure(self.areg[0], self.creg[0])
-    #     self.reset(self.areg[0])
-    #     self.barrier()
-
     def logical_measure(self, basis="Z"):
+        if basis not in ("X", "Y", "Z"):
+            raise ValueError("Not a valid measurement basis")
 
         if basis == "X":
             super().h(self.qreg)
@@ -222,38 +196,25 @@ class LogicalCircuit(QuantumCircuit):
 
     ##### Logical Gates
 
-    def x(self):
-        X_gate, qubit_map = None, None
-
+    def _logical_pauli(self, pauli):
         if self.active_code == "ten_one_two":
-            X_gate, qubit_map = self.tot_XL, self.tot_qubit_map
+            gate, qubit_map = getattr(self, f"tot_{pauli}L"), self.tot_qubit_map
         elif self.active_code == "steane":
-            X_gate, qubit_map = self.steane_XL, self.steane_qubit_map
+            gate, qubit_map = getattr(self, f"steane_{pauli}L"), self.steane_qubit_map
+        else:
+            raise ValueError("No active code: call encode() first")
 
-        self.append(X_gate, qubit_map)
+        self.append(gate, qubit_map)
         self.barrier()
+
+    def x(self):
+        self._logical_pauli("X")
 
     def y(self):
-        Y_gate, qubit_map = None, None
-
-        if self.active_code == "ten_one_two":
-            Y_gate, qubit_map = self.tot_YL, self.tot_qubit_map
-        elif self.active_code == "steane":
-            Y_gate, qubit_map = self.steane_YL, self.steane_qubit_map
-
-        self.append(Y_gate, qubit_map)
-        self.barrier()
+        self._logical_pauli("Y")
 
     def z(self):
-        Z_gate, qubit_map = None, None
-
-        if self.active_code == "ten_one_two":
-            Z_gate, qubit_map = self.tot_ZL, self.tot_qubit_map
-        elif self.active_code == "steane":
-            Z_gate, qubit_map = self.steane_ZL, self.steane_qubit_map
-
-        self.append(Z_gate, qubit_map)
-        self.barrier()
+        self._logical_pauli("Z")
 
     def h(self, stay_in_steane=True):
         if self.active_code == "ten_one_two":
@@ -328,7 +289,7 @@ class LogicalCircuit(QuantumCircuit):
             match gate:
                 case 'x':
                     self.x()
-                case 'x':
+                case 'y':
                     self.y()
                 case 'z':
                     self.z()
@@ -351,48 +312,52 @@ class LogicalCircuit(QuantumCircuit):
 
 
 
-    def get_logical_counts(self, counts: dict, decoding_type=None, measurement_basis='Z', max_weight_decoding=None):
-        logical_counts = {'0': 0, '1': 0}
+    def readout_checks(self, measurement_basis='Z'):
+        """
+        Parity checks H and logical vector of a logical_measure readout of the active code.
 
-        #Decodes based on parity matrix and number of qubits in code
-        def decode(n=7, H=None):
-            if decoding_type == "correct":
-                lookup_table = generate_readout_lookup_table(H, max_weight=max_weight_decoding)
+        H has one row per stabilizer that can be computed from the measured bits. logical marks the
+        measured bits whose parity is the logical outcome. Both are indexed with qubit 0 first.
+        """
+        if measurement_basis not in ('X', 'Y', 'Z'):
+            raise ValueError("Not a valid measurement basis")
 
-            for bitstring in counts.keys():
-                bit_array = np.array(list(bitstring[::-1]), dtype=int)[:n]
-    
-                if decoding_type is not None:
-                    syndrome = H @ bit_array % 2
-                    if decoding_type == "detect":
-                        if np.any(syndrome):
-                            continue
-                    elif decoding_type == "correct":
-                        error = lookup_table.get(tuple(syndrome))
-                        if error is None:
-                            continue
-                        bit_array ^= error
-
-                parity = np.sum(bit_array[:7]) % 2
-                logical_counts[str(parity)] += counts[bitstring]
-
-        #Selects args to pass to decoding function
-        if decoding_type is None:
-            decode()
+        if self.active_code == "steane":
+            n, G = 7, self.steane_G[0] #Same parity check matrix for every measurement basis
+        elif self.active_code == "ten_one_two":
+            #No purely Y stabilizers, so a Y measurement has no checks
+            n, G = 10, {'X': self.tot_G[0], 'Z': self.tot_G[1], 'Y': np.zeros((0, 10))}[measurement_basis]
         else:
-            if self.active_code == "steane":
-                H = self.steane_G[0][np.any(self.steane_G[0], axis=1)] #Same parity check matrix for every measurement basis
-                decode(n=7, H=H)
+            raise ValueError("No active code: call encode() first")
 
-            elif self.active_code == "ten_one_two":
-                match measurement_basis:
-                    case 'X':
-                        H = self.tot_G[0][np.any(self.tot_G[0], axis=1)]
-                    case 'Z':
-                        H = self.tot_G[1][np.any(self.tot_G[1], axis=1)]
-                    case 'Y':
-                        H = np.zeros((0, 10), dtype=int) #No purely Y stabilizers
+        H = G[np.any(G, axis=1)].astype(np.uint8)
+        logical = (np.arange(n) < 7).astype(np.uint8) #Both codes have logical X, Y and Z operators acting on qubits 0-6
+        return H, logical
 
-                decode(n=10, H=H)
+    def get_logical_counts(self, counts: dict, decoding_type=None, measurement_basis='Z', max_weight_decoding=None, discard_ambiguous=True):
+        """
+        Logical counts of a logical_measure readout.
+
+        decoding_type: None (parity as measured), "detect" (discard shots with a violated parity check)
+        or "correct" (minimum-weight correction of the measured bits, up to max_weight_decoding flips).
+        discard_ambiguous: with "correct", discard shots whose syndrome has equally light corrections
+        that disagree on the logical outcome. If False, the first correction found is applied.
+        """
+        if decoding_type is None:
+            #No checks needed: parity of the first 7 qubits as measured
+            H, logical = np.zeros((0, 10), dtype=np.uint8), (np.arange(10) < 7).astype(np.uint8)
+        else:
+            H, logical = self.readout_checks(measurement_basis)
+
+        lookup_table = None
+        if decoding_type == "correct":
+            lookup_table = generate_readout_lookup_table(H, max_weight=max_weight_decoding, logical=logical if discard_ambiguous else None)
+
+        logical_counts = {'0': 0, '1': 0}
+        for bitstring, count in counts.items():
+            bits = np.array(list(bitstring[::-1]), dtype=np.uint8)[:len(logical)]
+            outcome = decode_readout(bits, H, logical, decoding_type, lookup_table)
+            if outcome is not None:
+                logical_counts[str(outcome)] += count
 
         return logical_counts

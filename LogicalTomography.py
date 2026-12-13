@@ -28,7 +28,6 @@ Conventions
 from __future__ import annotations
 
 import copy
-import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -37,6 +36,7 @@ from qiskit.quantum_info import DensityMatrix, Operator, Pauli, PauliList, State
 
 import Library as Lib
 from LogicalGeneral import LogicalCircuitGeneral as CodeGenerator
+from MWDecoder import decode_readout, generate_readout_lookup_table
 
 LOGICAL_PAULIS = ("X", "Y", "Z")
 CARDINAL_STATES = ("0", "1", "+", "-", "r", "l")  # Qiskit labels: r = |+i>, l = |-i>
@@ -195,7 +195,7 @@ class ReadoutPlan:
     sign: int                   # logical eigenvalue = sign * (-1)^(parity over support)
     checks: np.ndarray          # (c, n) 0/1: one row per parity check (stabilizer readable in `basis`)
     check_signs: np.ndarray     # (c,) +-1: a check is violated when check_sign * (-1)^parity = -1
-    decoder: dict = field(repr=False, default_factory=dict)  # syndrome tuple -> logical flip (None = ambiguous)
+    decoder: dict = field(repr=False, default_factory=dict)  # syndrome tuple -> bits to flip (None = ambiguous)
 
     def describe(self):
         sign_char = "-" if self.sign < 0 else "+"
@@ -232,36 +232,6 @@ def _gf2_independent_rows(rows):
                 break
             value ^= pivots[leading_bit]
     return chosen
-
-
-def _build_decoder(checks, support, max_weight):
-    """
-    Minimum-weight lookup-table decoder for bit flips of the measured bits.
-
-    Enumerates flip patterns from weight 0 upwards and maps each syndrome to whether its lowest-weight
-    explanation flips the logical parity. If explanations of the same (minimum) weight disagree on the
-    logical flip, the syndrome maps to None and such shots are discarded. Syndromes not reached by
-    flips of weight <= max_weight are missing from the table and are discarded too.
-    """
-    n = checks.shape[1]
-    table = {}
-    for weight in range(0, max_weight + 1):
-        # Collect, for each syndrome first seen at this weight, every possible logical flip
-        logical_flips = {}
-        for flipped_qubits in itertools.combinations(range(n), weight):
-            error = np.zeros(n, dtype=int)
-            error[list(flipped_qubits)] = 1
-            syndrome = tuple((checks @ error) % 2)
-            if syndrome not in table:
-                logical_flips.setdefault(syndrome, set()).add(int(support @ error) % 2)
-
-        for syndrome, flips in logical_flips.items():
-            table[syndrome] = flips.pop() if len(flips) == 1 else None
-
-        # Stop early once every possible syndrome has an entry
-        if len(table) == 2 ** len(checks):
-            break
-    return table
 
 
 def plan_readout(code: LogicalCode, logical: str, group: PauliList | None = None) -> ReadoutPlan:
@@ -313,8 +283,10 @@ def plan_readout(code: LogicalCode, logical: str, group: PauliList | None = None
     checks = readable_supports[independent].reshape(len(independent), code.n)
     check_signs = np.array([_sign(group[int(readable[j])]) for j in independent], dtype=int)
 
-    # Step 3: lookup-table decoder that corrects up to floor((d-1)/2) flipped bits (at least 1)
-    decoder = _build_decoder(checks, support, max_weight=max(1, (code.d - 1) // 2))
+    # Step 3: lookup-table decoder that corrects up to floor((d-1)/2) flipped bits (at least 1).
+    # Syndromes whose minimum-weight corrections disagree on the logical outcome map to None, and
+    # syndromes not reached within the weight limit are missing; both are discarded by "correct".
+    decoder = generate_readout_lookup_table(checks, max_weight=max(1, (code.d - 1) // 2), logical=support)
 
     return ReadoutPlan(
         logical=logical,
@@ -485,13 +457,22 @@ class LogicalStateTomography:
 
     ##### Execution
 
-    def measure(self, circuit, shots=4096, backend=None, noise_model=None, seed=None, **run_options):
+    def measure(self, circuit, shots=4096, backend=None, noise_model=None, seed=None, executor=None, **run_options):
         """
         Run the three readout circuits.
 
         Defaults to AerSimulator (with `noise_model` if given). Returns
         {logical: {tomo-register bitstring: count}}, with the counts of all other registers marginalised out.
+
+        executor: optional callable (circuits, shots=..., seed=...) -> list of Qiskit counts dicts, one per
+            circuit. It replaces transpilation and execution entirely, e.g. a DeviceNoise.DeviceSimulator
+            (device-calibrated noise) or a wrapper that submits to real hardware.
         """
+        if executor is not None:
+            circuits = self.circuits(circuit)
+            all_counts = executor(list(circuits.values()), shots=shots, seed=seed)
+            return {p: self._tomo_marginal(counts) for p, counts in zip(LOGICAL_PAULIS, all_counts)}
+
         if backend is None:
             from qiskit_aer import AerSimulator
             if noise_model is not None:
@@ -507,15 +488,17 @@ class LogicalStateTomography:
         transpiled = transpile(list(circuits.values()), backend)
         result = backend.run(transpiled, shots=shots, **run_options).result()
 
-        data = {}
-        for i, p in enumerate(LOGICAL_PAULIS):
-            marginal = {}
-            for key, count in result.get_counts(i).items():
-                # Counts keys are space-separated registers, the last-added first; "tomo" was added last
-                tomo_bits = key.split()[0]
-                marginal[tomo_bits] = marginal.get(tomo_bits, 0) + count
-            data[p] = marginal
-        return data
+        return {p: self._tomo_marginal(result.get_counts(i)) for i, p in enumerate(LOGICAL_PAULIS)}
+
+    @staticmethod
+    def _tomo_marginal(counts):
+        """Counts of the "tomo" register alone, with every other classical register marginalised out."""
+        marginal = {}
+        for key, count in counts.items():
+            # Counts keys are space-separated registers, the last-added first; "tomo" was added last
+            tomo_bits = key.split()[0]
+            marginal[tomo_bits] = marginal.get(tomo_bits, 0) + count
+        return marginal
 
     ##### Post-processing
 
@@ -526,25 +509,16 @@ class LogicalStateTomography:
         The sign of the logical operator is applied here, so the outcome is the eigenvalue of the
         logical Pauli itself, not of its unsigned representative.
         """
-        bits = np.array([int(b) for b in bitstring[::-1]])  # Qiskit bitstrings put bit 0 last
+        bits = np.array([int(b) for b in bitstring[::-1]], dtype=np.uint8)  # Qiskit bitstrings put bit 0 last
         sign_bit = int(plan.sign < 0)
 
         if self.method == "ancilla":
             return int(bits[0]) ^ sign_bit
 
-        outcome = int(plan.support @ bits) % 2
-        if decode != "raw" and len(plan.checks):
-            # A check is violated when its measured parity disagrees with the stabilizer's sign
-            syndrome = tuple(((plan.checks @ bits) % 2) ^ (plan.check_signs < 0))
-            if decode == "detect":
-                if any(syndrome):
-                    return None
-            else:
-                flip = plan.decoder.get(syndrome)
-                if flip is None:
-                    return None
-                outcome ^= flip
-        return outcome ^ sign_bit
+        # A check is violated when its measured parity disagrees with the stabilizer's sign
+        outcome = decode_readout(bits, plan.checks, plan.support, None if decode == "raw" else decode,
+                                 plan.decoder, expected_syndrome=plan.check_signs < 0)
+        return None if outcome is None else outcome ^ sign_bit
 
     def reconstruct(self, data, decode="correct") -> TomographyResult:
         """
