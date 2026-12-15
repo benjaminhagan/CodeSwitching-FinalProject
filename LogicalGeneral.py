@@ -6,7 +6,6 @@ from qiskit.circuit import Bit, Measure
 from qiskit.circuit.classical import expr
 from qiskit.quantum_info import Statevector, DensityMatrix, Pauli
 from qiskit_addon_utils.slicing import slice_by_depth
-from qiskit import _numpy_compat
 from qiskit.transpiler import PassManager
 
 from typing import Iterable

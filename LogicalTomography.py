@@ -1,22 +1,30 @@
 """
-Logical quantum state tomography for a single encoded qubit.
+Logical quantum state tomography and process tomography for a single encoded qubit.
 
-Tomography of one logical qubit means estimating its logical Bloch vector
+State tomography of one logical qubit means estimating its logical Bloch vector
 (<X_L>, <Y_L>, <Z_L>). Each component is measured in a separate experiment, and every
 experiment re-runs the full state-preparation circuit with a different readout appended.
 
+Process tomography of a logical gate means estimating the map it applies to that Bloch vector,
+r_out = R r_in + t. It is state tomography of the gate's output, repeated for the six logical
+cardinal input states.
+
 Pipeline
 --------
-1. LogicalCode            - the stabilizers and logical X/Y/Z of a code, written as signed Paulis in
-                            *physical* qubit order (code qubit i = i-th data qubit of the circuit).
-2. ReadoutPlan            - for one logical Pauli: which single-qubit basis to measure each data
-                            qubit in, how to turn those bits into the logical outcome, and which
-                            stabilizers can be checked from the same bits (used to detect/correct errors).
-3. LogicalStateTomography - appends the readout to a copy of any state-preparation circuit, runs it,
-                            and turns the counts into a Bloch vector with decode = "raw" | "detect" | "correct".
-4. TomographyResult       - the logical Bloch vector with standard errors, density matrix and fidelity.
+1. LogicalCode              - the stabilizers and logical X/Y/Z of a code, written as signed Paulis in
+                              *physical* qubit order (code qubit i = i-th data qubit of the circuit).
+2. ReadoutPlan              - for one logical Pauli: which single-qubit basis to measure each data
+                              qubit in, how to turn those bits into the logical outcome, and which
+                              stabilizers can be checked from the same bits (used to detect/correct errors).
+3. LogicalStateTomography   - appends the readout to a copy of any state-preparation circuit, runs it,
+                              and turns the counts into a Bloch vector with decode = "raw" | "detect" | "correct".
+4. TomographyResult         - the logical Bloch vector with standard errors, density matrix and fidelity.
+5. LogicalProcessTomography - runs the state tomography on the output of a gate for each of the six
+                              cardinal inputs and combines the six Bloch vectors into a process.
+6. ProcessTomographyResult  - the Pauli transfer matrix with standard errors, Choi/chi matrices,
+                              process fidelity and average gate fidelity.
 
-The tomography does not care how the logical state was made (code switching, magic-state
+The tomography does not care how the logical state or gate was made (code switching, magic-state
 injection, ...). It only needs the circuit and which circuit qubits hold the code block.
 
 Conventions
@@ -24,6 +32,7 @@ Conventions
 - Qiskit Pauli labels are printed with qubit 0 on the *right*; everything else in this file
   (bases, supports, checks, measured bits) is indexed with qubit 0 *first*.
 - A logical outcome bit of 0 means eigenvalue +1 and 1 means eigenvalue -1.
+- Pauli transfer matrices are 4x4, real, and ordered (I, X, Y, Z) in both rows and columns.
 """
 from __future__ import annotations
 
@@ -32,7 +41,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from qiskit import AncillaRegister, ClassicalRegister, QuantumCircuit, transpile
-from qiskit.quantum_info import DensityMatrix, Operator, Pauli, PauliList, Statevector, state_fidelity
+from qiskit.quantum_info import (PTM, Chi, Choi, DensityMatrix, Operator, Pauli, PauliList, Statevector,
+                                 process_fidelity, state_fidelity)
+from qiskit.quantum_info.operators.channel.quantum_channel import QuantumChannel
 
 import Library as Lib
 from LogicalGeneral import LogicalCircuitGeneral as CodeGenerator
@@ -41,6 +52,10 @@ from MWDecoder import decode_readout, generate_readout_lookup_table
 LOGICAL_PAULIS = ("X", "Y", "Z")
 CARDINAL_STATES = ("0", "1", "+", "-", "r", "l")  # Qiskit labels: r = |+i>, l = |-i>
 DECODE_MODES = ("raw", "detect", "correct")
+
+# The (+1, -1) eigenstates of each logical Pauli, as CARDINAL_STATES labels. Process tomography
+# gets column P of the Pauli transfer matrix from the difference of the outputs of such a pair.
+CARDINAL_PAIRS = {"X": ("+", "-"), "Y": ("r", "l"), "Z": ("0", "1")}
 READOUT_METHODS = ("transversal", "ancilla")
 
 # Each single-qubit Pauli is stored as an integer code = x + 2*z, so that
@@ -568,6 +583,272 @@ class LogicalStateTomography:
         return self.reconstruct(data, decode=decode)
 
 
+##############################
+##### Process tomography #####
+##############################
+
+def pauli_transfer_matrix(channel) -> np.ndarray:
+    """
+    4x4 real Pauli transfer matrix (PTM) of a single-qubit gate or channel, ordered (I, X, Y, Z).
+
+    Entry [i, j] is Tr(P_i E(P_j)) / 2. Accepts anything Qiskit can turn into an Operator (a gate such
+    as TGate(), a one-qubit circuit, a 2x2 unitary) or any Qiskit channel object (Choi, PTM, Kraus, ...).
+    """
+    if not isinstance(channel, QuantumChannel):
+        channel = Operator(channel)
+    ptm = PTM(channel).data
+    if ptm.shape != (4, 4):
+        raise ValueError("Expected a single-qubit gate or channel")
+    return ptm.real
+
+
+def _nearest_cptp(ptm, max_iterations=10000, tolerance=1e-12):
+    """
+    Closest completely positive, trace preserving (CPTP) map to a single-qubit PTM, in Frobenius norm.
+
+    Uses Dykstra's alternating projections between the two convex sets:
+        trace preserving    - the first row of the PTM is (1, 0, 0, 0);
+        completely positive - the Choi matrix has no negative eigenvalues.
+    The PTM and the Choi matrix are related by an orthogonal change of basis (up to a constant), so the
+    closest point in one representation is also the closest point in the other.
+    """
+    def project_tp(matrix):
+        matrix = matrix.copy()
+        matrix[0] = (1, 0, 0, 0)
+        return matrix
+
+    def project_cp(matrix):
+        choi = Choi(PTM(matrix)).data
+        eigenvalues, eigenvectors = np.linalg.eigh((choi + choi.conj().T) / 2)
+        choi = (eigenvectors * np.clip(eigenvalues, 0, None)) @ eigenvectors.conj().T
+        return PTM(Choi(choi)).data.real
+
+    x = project_tp(np.asarray(ptm, dtype=float))
+    correction = np.zeros((4, 4))  # Dykstra's correction for the (non-affine) CP projection
+    for _ in range(max_iterations):
+        y = project_cp(x + correction)
+        correction = x + correction - y
+        x_next = project_tp(y)
+        converged = np.abs(x_next - y).max() < tolerance
+        x = x_next
+        if converged:
+            break
+    return x
+
+
+@dataclass
+class ProcessTomographyResult:
+    """
+    Reconstructed logical process (single logical qubit).
+
+    The process is stored as its Pauli transfer matrix (PTM), ordered (I, X, Y, Z):
+
+        ptm = [[1, 0, 0, 0],        A state with Bloch vector r is mapped to R r + t.
+               [t,    R    ]]       R (3x3) is the unital part and t (3,) the non-unital part.
+
+    For an ideal unitary gate R is a rotation matrix and t = 0. Entries are NaN when a basis they
+    depend on had every shot discarded by the decoder.
+    """
+
+    ptm: np.ndarray              # (4, 4) linear-inversion estimate
+    ptm_stderr: np.ndarray       # (4, 4) standard error of each entry (the first row is exact, so 0)
+    states: dict                 # {input label: TomographyResult of the output state}, in CARDINAL_STATES order
+    method: str                  # readout method, "transversal" or "ancilla"
+    decode: str                  # decode mode actually used
+
+    @property
+    def unital_part(self) -> np.ndarray:
+        """R: the 3x3 block acting on the Bloch vector. Column j is the image of the j-th Bloch axis."""
+        return self.ptm[1:, 1:]
+
+    @property
+    def nonunital_part(self) -> np.ndarray:
+        """t: the output Bloch vector of the maximally mixed state. Zero for any unitary gate."""
+        return self.ptm[1:, 0]
+
+    @property
+    def acceptance(self) -> dict:
+        """Fraction of shots kept for each input state, averaged over the three readout bases."""
+        return {label: float(result.acceptance.mean()) for label, result in self.states.items()}
+
+    ##### Other representations of the same process
+
+    @property
+    def choi(self) -> Choi:
+        """Choi matrix of the linear-inversion estimate (Qiskit normalisation, trace 2). May have negative eigenvalues."""
+        self._require_complete()
+        return Choi(PTM(self.ptm))
+
+    @property
+    def chi(self) -> Chi:
+        """Chi (process) matrix of the linear-inversion estimate in the (I, X, Y, Z) basis (trace 2)."""
+        self._require_complete()
+        return Chi(PTM(self.ptm))
+
+    @property
+    def ptm_physical(self) -> np.ndarray:
+        """
+        PTM of the physical (completely positive, trace preserving) process closest to the estimate.
+
+        The linear-inversion estimate is trace preserving by construction, but shot noise can make it
+        slightly non completely positive (a negative Choi eigenvalue), just as it can push a Bloch
+        vector outside the sphere. This returns the closest CPTP map in Frobenius norm; it equals
+        `ptm` when the estimate is already physical. The process analogue of TomographyResult.rho_physical.
+        """
+        self._require_complete()
+        return _nearest_cptp(self.ptm)
+
+    @property
+    def choi_physical(self) -> Choi:
+        """Choi matrix of ptm_physical (positive semidefinite, trace 2)."""
+        return Choi(PTM(self.ptm_physical))
+
+    ##### Figures of merit
+
+    def process_fidelity(self, target):
+        """
+        Process fidelity with a *unitary* target gate, returned as (F, stderr).
+
+        F = Tr(ptm_target^T ptm) / 4, the overlap of the two Choi states. It is linear in the data,
+        so it is unbiased (and can exceed 1 by shot noise), and its error follows directly from the
+        per-entry standard errors: entries in different columns come from different experiments, and
+        the non-unital column does not contribute because a unitary target has t = 0.
+        """
+        ideal = pauli_transfer_matrix(target)
+        if not np.allclose(ideal.T @ ideal, np.eye(4), atol=1e-8):
+            raise ValueError("process_fidelity() needs a unitary target; use process_fidelity_physical() otherwise")
+        F = float(np.sum(ideal * self.ptm)) / 4
+        stderr = float(np.sqrt(np.sum((ideal * self.ptm_stderr) ** 2))) / 4
+        return F, stderr
+
+    def average_gate_fidelity(self, target):
+        """
+        Average gate fidelity with a unitary target, returned as (F, stderr): F_avg = (2 F_process + 1) / 3.
+
+        This is exactly the mean output-state fidelity over the six cardinal inputs, i.e. the number
+        the module-level average_gate_fidelity() computes from the same shots and decode mode.
+        """
+        F, stderr = self.process_fidelity(target)
+        return (2 * F + 1) / 3, 2 * stderr / 3
+
+    def process_fidelity_physical(self, target):
+        """Process fidelity between the physical estimate and any target gate or channel."""
+        if not isinstance(target, QuantumChannel):
+            target = Operator(target)
+        return float(process_fidelity(self.choi_physical, target, require_cp=False, require_tp=False))
+
+    ##### Diagnostics
+
+    @property
+    def linearity_chi2(self):
+        """
+        Consistency of the six outputs with a single linear map, returned as (chi2, degrees of freedom).
+
+        The six inputs give 18 numbers for the 12 parameters of the PTM. The 6 spare numbers say that
+        the midpoint (r(+P) + r(-P)) / 2 must be the same vector t for P = X, Y and Z. chi2 is the
+        scatter of the three midpoints around their weighted mean, in units of their standard errors;
+        for a linear process it is about its degrees of freedom (6). A much larger value means the
+        process depends on the input in a way no single-qubit channel can, e.g. because post-selection
+        ("detect"/"correct") kept a different fraction of shots for different inputs, or the input
+        states were prepared with different errors.
+
+        Each standard error is floored at 1/shots so that noiseless components (error 0) do not divide by zero.
+        """
+        self._require_complete()
+        midpoints, variances = [], []
+        for plus, minus in CARDINAL_PAIRS.values():
+            a, b = self.states[plus], self.states[minus]
+            midpoints.append((a.bloch + b.bloch) / 2)
+            error_a = np.maximum(a.bloch_stderr, 1 / np.maximum(a.kept, 1))
+            error_b = np.maximum(b.bloch_stderr, 1 / np.maximum(b.kept, 1))
+            variances.append((error_a**2 + error_b**2) / 4)
+        midpoints, weights = np.array(midpoints), 1 / np.array(variances)
+
+        weighted_mean = (weights * midpoints).sum(axis=0) / weights.sum(axis=0)
+        chi2 = float(np.sum(weights * (midpoints - weighted_mean) ** 2))
+        return chi2, 6
+
+    def _require_complete(self):
+        if np.isnan(self.ptm).any():
+            raise ValueError("PTM has NaN entries (every shot of some basis was discarded by the decoder)")
+
+
+class LogicalProcessTomography:
+    """
+    Logical process tomography of a gate acting on one code block.
+
+    Runs logical state tomography on the gate's output for each of the six logical cardinal input
+    states and combines the six output Bloch vectors into a Pauli transfer matrix:
+
+        column P of R = (r(+P) - r(-P)) / 2     for P = X, Y, Z  (pairs in CARDINAL_PAIRS)
+        t             = mean of the six output Bloch vectors
+
+    where r(+P) / r(-P) are the output Bloch vectors for the +1 / -1 eigenstate of logical P.
+
+    The reconstructed process is everything between "nothing" and the readout: preparation of the
+    cardinal state, the gate, and the readout itself (SPAM errors are included). Run it on the same
+    preparation with the gate left out to see how much of the error is SPAM.
+
+    Args:
+        tomography: the LogicalStateTomography that reads out the block the logical qubit ends up in.
+            It fixes the code, the data qubits and the readout method.
+    """
+
+    def __init__(self, tomography: LogicalStateTomography):
+        self.tomography = tomography
+
+    def measure(self, circuit_factory, shots=4096, seed=None, **measure_options):
+        """
+        Run the 18 circuits (6 inputs x 3 readout bases).
+
+        circuit_factory(label) must return the circuit that prepares the logical cardinal state `label`
+        (one of CARDINAL_STATES) and then applies the gate under test - the same interface as
+        average_gate_fidelity. measure_options are passed to LogicalStateTomography.measure
+        (backend, noise_model, executor, ...).
+
+        seed: makes the run reproducible. Each input state gets its own seed derived from it, because
+            simulating two inputs with the same seed gives them the same shot noise, and the error
+            bars and linearity_chi2 assume the six experiments are independent.
+
+        Returns {label: {logical Pauli: {tomo-register bitstring: count}}}.
+        """
+        data = {}
+        for index, label in enumerate(CARDINAL_STATES):
+            input_seed = None if seed is None else seed + 1000 * index
+            data[label] = self.tomography.measure(circuit_factory(label), shots=shots, seed=input_seed, **measure_options)
+        return data
+
+    def reconstruct(self, data, decode="correct") -> ProcessTomographyResult:
+        """
+        Turn counts from `measure` into a ProcessTomographyResult.
+
+        `decode` is the same as in LogicalStateTomography.reconstruct, and the same `data` can be
+        reconstructed with all three modes.
+        """
+        states = {label: self.tomography.reconstruct(data[label], decode=decode) for label in CARDINAL_STATES}
+
+        ptm, ptm_stderr = np.zeros((4, 4)), np.zeros((4, 4))
+        ptm[0, 0] = 1.0  # trace preservation: every reconstructed output state has trace 1
+
+        # Unital part: each column from the difference of the outputs of one +/- pair of inputs
+        for column, (plus, minus) in enumerate(CARDINAL_PAIRS.values(), start=1):
+            a, b = states[plus], states[minus]
+            ptm[1:, column] = (a.bloch - b.bloch) / 2
+            ptm_stderr[1:, column] = np.sqrt(a.bloch_stderr**2 + b.bloch_stderr**2) / 2
+
+        # Non-unital part: the six inputs average to the maximally mixed state, so t is the mean output
+        ptm[1:, 0] = np.mean([result.bloch for result in states.values()], axis=0)
+        ptm_stderr[1:, 0] = np.sqrt(np.sum([result.bloch_stderr**2 for result in states.values()], axis=0)) / len(states)
+
+        first = next(iter(states.values()))
+        return ProcessTomographyResult(ptm, ptm_stderr, states, first.method, first.decode)
+
+    def run(self, circuit_factory, shots=4096, decode="correct", **measure_options) -> ProcessTomographyResult:
+        """measure + reconstruct in one call."""
+        data = self.measure(circuit_factory, shots=shots, **measure_options)
+        return self.reconstruct(data, decode=decode)
+
+
 ######################################
 ##### Gate-level figure of merit #####
 ######################################
@@ -581,6 +862,9 @@ def average_gate_fidelity(tomography, circuit_factory, ideal_gate, shots=4096, d
     state 2-design, so the mean of their output-state fidelities equals the Haar-average gate fidelity.
     This number includes state-preparation and measurement (SPAM) error: run it with the gate replaced
     by the identity to get the SPAM baseline.
+
+    LogicalProcessTomography takes the same circuits and gives the full process instead of this one
+    number; ProcessTomographyResult.average_gate_fidelity is the same quantity computed from the PTM.
 
     `decode` may be a single mode or a list of modes; all modes are evaluated on the same shots.
     Returns {decode: {"average": (F, stderr), "states": {label: (F, stderr)}, "acceptance": float}}.
