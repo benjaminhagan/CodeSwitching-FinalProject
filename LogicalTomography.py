@@ -27,6 +27,12 @@ Pipeline
 The tomography does not care how the logical state or gate was made (code switching, magic-state
 injection, ...). It only needs the circuit and which circuit qubits hold the code block.
 
+Post-selection
+--------------
+A circuit may flag shots for rejection: every classical register whose name starts with
+POSTSELECT_PREFIX ("ps_") must read all zeros, otherwise the shot is discarded in every decode mode and
+counted in the acceptance (e.g. a failed magic-state distillation in MagicStateInjection.py).
+
 Conventions
 -----------
 - Qiskit Pauli labels are printed with qubit 0 on the *right*; everything else in this file
@@ -57,6 +63,11 @@ DECODE_MODES = ("raw", "detect", "correct")
 # gets column P of the Pauli transfer matrix from the difference of the outputs of such a pair.
 CARDINAL_PAIRS = {"X": ("+", "-"), "Y": ("r", "l"), "Z": ("0", "1")}
 READOUT_METHODS = ("transversal", "ancilla")
+
+# Classical registers named POSTSELECT_PREFIX + ... must read all zeros for a shot to be kept. Rejected shots
+# are collected under the counts key REJECTED, so that reconstruct() discards them and reports them in the acceptance.
+POSTSELECT_PREFIX = "ps_"
+REJECTED = "rejected"
 
 # Each single-qubit Pauli is stored as an integer code = x + 2*z, so that
 #   0 -> I,  1 -> X,  2 -> Z,  3 -> Y
@@ -478,6 +489,7 @@ class LogicalStateTomography:
 
         Defaults to AerSimulator (with `noise_model` if given). Returns
         {logical: {tomo-register bitstring: count}}, with the counts of all other registers marginalised out.
+        Shots rejected by a post-selection register (see POSTSELECT_PREFIX) are counted under the key REJECTED.
 
         executor: optional callable (circuits, shots=..., seed=...) -> list of Qiskit counts dicts, one per
             circuit. It replaces transpilation and execution entirely, e.g. a DeviceNoise.DeviceSimulator
@@ -486,7 +498,7 @@ class LogicalStateTomography:
         if executor is not None:
             circuits = self.circuits(circuit)
             all_counts = executor(list(circuits.values()), shots=shots, seed=seed)
-            return {p: self._tomo_marginal(counts) for p, counts in zip(LOGICAL_PAULIS, all_counts)}
+            return {p: self._tomo_marginal(counts, circuits[p]) for p, counts in zip(LOGICAL_PAULIS, all_counts)}
 
         if backend is None:
             from qiskit_aer import AerSimulator
@@ -503,15 +515,29 @@ class LogicalStateTomography:
         transpiled = transpile(list(circuits.values()), backend)
         result = backend.run(transpiled, shots=shots, **run_options).result()
 
-        return {p: self._tomo_marginal(result.get_counts(i)) for i, p in enumerate(LOGICAL_PAULIS)}
+        return {p: self._tomo_marginal(result.get_counts(i), circuits[p]) for i, p in enumerate(LOGICAL_PAULIS)}
 
     @staticmethod
-    def _tomo_marginal(counts):
-        """Counts of the "tomo" register alone, with every other classical register marginalised out."""
+    def _tomo_marginal(counts, circuit=None):
+        """
+        Counts of the "tomo" register alone, with every other classical register marginalised out.
+
+        If `circuit` (the measurement circuit the counts came from) is given, shots in which a post-selection
+        register (name starting with POSTSELECT_PREFIX) holds a 1 are collected under the key REJECTED.
+        """
+        # Counts keys are space-separated registers, the last-added first; "tomo" was added last
+        postselect = []
+        if circuit is not None:
+            names = [creg.name for creg in reversed(circuit.cregs)]
+            postselect = [i for i, name in enumerate(names) if name.startswith(POSTSELECT_PREFIX)]
+
         marginal = {}
         for key, count in counts.items():
-            # Counts keys are space-separated registers, the last-added first; "tomo" was added last
-            tomo_bits = key.split()[0]
+            registers = key.split()
+            if any("1" in registers[i] for i in postselect):
+                tomo_bits = REJECTED
+            else:
+                tomo_bits = registers[0]
             marginal[tomo_bits] = marginal.get(tomo_bits, 0) + count
         return marginal
 
@@ -522,8 +548,11 @@ class LogicalStateTomography:
         Logical outcome bit (0 -> +1, 1 -> -1) of one shot, or None if the shot is discarded.
 
         The sign of the logical operator is applied here, so the outcome is the eigenvalue of the
-        logical Pauli itself, not of its unsigned representative.
+        logical Pauli itself, not of its unsigned representative. Shots rejected by post-selection
+        (key REJECTED) are discarded in every decode mode.
         """
+        if bitstring == REJECTED:
+            return None
         bits = np.array([int(b) for b in bitstring[::-1]], dtype=np.uint8)  # Qiskit bitstrings put bit 0 last
         sign_bit = int(plan.sign < 0)
 
