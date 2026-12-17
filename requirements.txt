@@ -8,3 +8,5 @@ pylatexenc
 LogicalQ
 qiskit-aer
 qiskit-ibm-runtime
+plotly
+ipywidgets

@@ -32,6 +32,10 @@ Post-selection
 A circuit may flag shots for rejection: every classical register whose name starts with
 POSTSELECT_PREFIX ("ps_") must read all zeros, otherwise the shot is discarded in every decode mode and
 counted in the acceptance (e.g. a failed magic-state distillation in MagicStateInjection.py).
+Rules that are not "all zeros" (e.g. the flag and consistency checks of CodeSwitchingFT.py) are given as
+LogicalStateTomography(..., postselect=rule): rule(registers, circuit) -> bool, where registers maps every
+classical register name to its bit string (Qiskit order: bit 0 last) and circuit is the measurement circuit
+the shot came from. A shot is kept only if it passes both.
 
 Conventions
 -----------
@@ -413,13 +417,16 @@ class LogicalStateTomography:
                     the logical operator and the stabilizer checks classically (fault-tolerant readout).
                 "ancilla" - phase-kickback measurement of the logical operator onto one fresh ancilla
                     (non-destructive but not fault tolerant and gives no checks, so decode is forced to "raw").
+        postselect: optional rule(registers, circuit) -> bool that a shot must pass to be kept (see the module
+            docstring, "Post-selection"). Rejected shots are discarded in every decode mode, like "ps_" registers.
     """
 
-    def __init__(self, code: LogicalCode, data_qubits=None, method="transversal"):
+    def __init__(self, code: LogicalCode, data_qubits=None, method="transversal", postselect=None):
         if method not in READOUT_METHODS:
             raise ValueError(f"Unknown readout method '{method}'")
         self.code = code
         self.method = method
+        self.postselect = postselect
 
         if data_qubits is None:
             self.data_qubits = list(range(code.n))
@@ -492,13 +499,13 @@ class LogicalStateTomography:
         Shots rejected by a post-selection register (see POSTSELECT_PREFIX) are counted under the key REJECTED.
 
         executor: optional callable (circuits, shots=..., seed=...) -> list of Qiskit counts dicts, one per
-            circuit. It replaces transpilation and execution entirely, e.g. a DeviceNoise.DeviceSimulator
-            (device-calibrated noise) or a wrapper that submits to real hardware.
+            circuit. It replaces transpilation and execution entirely, e.g. MagicStateInjection.ideal_delivery_executor
+            or hardware_tomography.sampler_executor (IBM hardware: IBM backends no longer accept backend.run).
         """
         if executor is not None:
             circuits = self.circuits(circuit)
             all_counts = executor(list(circuits.values()), shots=shots, seed=seed)
-            return {p: self._tomo_marginal(counts, circuits[p]) for p, counts in zip(LOGICAL_PAULIS, all_counts)}
+            return {p: self.marginal(counts, circuits[p]) for p, counts in zip(LOGICAL_PAULIS, all_counts)}
 
         if backend is None:
             from qiskit_aer import AerSimulator
@@ -515,29 +522,40 @@ class LogicalStateTomography:
         transpiled = transpile(list(circuits.values()), backend)
         result = backend.run(transpiled, shots=shots, **run_options).result()
 
-        return {p: self._tomo_marginal(result.get_counts(i), circuits[p]) for i, p in enumerate(LOGICAL_PAULIS)}
+        return {p: self.marginal(result.get_counts(i), circuits[p]) for i, p in enumerate(LOGICAL_PAULIS)}
 
-    @staticmethod
-    def _tomo_marginal(counts, circuit=None):
+    def marginal(self, counts, circuit=None):
         """
         Counts of the "tomo" register alone, with every other classical register marginalised out.
 
+        counts: Qiskit counts of one measurement circuit, keys with space-separated registers (last-added first).
         If `circuit` (the measurement circuit the counts came from) is given, shots in which a post-selection
-        register (name starting with POSTSELECT_PREFIX) holds a 1 are collected under the key REJECTED.
+        register (name starting with POSTSELECT_PREFIX) holds a 1, or that fail this tomography's `postselect`
+        rule, are collected under the key REJECTED. Use it to post-process counts gathered elsewhere (e.g. from
+        hardware jobs): data = {p: tomo.marginal(counts[p], circuits[p])} goes straight into reconstruct().
         """
+        return self._tomo_marginal(counts, circuit, self.postselect)
+
+    @staticmethod
+    def _tomo_marginal(counts, circuit=None, postselect=None):
+        """marginal() without a LogicalStateTomography: `postselect` is the optional rule(registers, circuit)."""
         # Counts keys are space-separated registers, the last-added first; "tomo" was added last
-        postselect = []
+        names, prefixed = [], []
         if circuit is not None:
             names = [creg.name for creg in reversed(circuit.cregs)]
-            postselect = [i for i, name in enumerate(names) if name.startswith(POSTSELECT_PREFIX)]
+            prefixed = [i for i, name in enumerate(names) if name.startswith(POSTSELECT_PREFIX)]
+        elif postselect is not None:
+            raise ValueError("A postselect rule needs the circuit the counts came from")
 
         marginal = {}
         for key, count in counts.items():
             registers = key.split()
-            if any("1" in registers[i] for i in postselect):
-                tomo_bits = REJECTED
-            else:
-                tomo_bits = registers[0]
+            rejected = any("1" in registers[i] for i in prefixed)
+            if not rejected and postselect is not None:
+                if len(registers) != len(names):
+                    raise ValueError(f"Counts key '{key}' does not match the registers {names} of the circuit")
+                rejected = not postselect(dict(zip(names, registers)), circuit)
+            tomo_bits = REJECTED if rejected else registers[0]
             marginal[tomo_bits] = marginal.get(tomo_bits, 0) + count
         return marginal
 

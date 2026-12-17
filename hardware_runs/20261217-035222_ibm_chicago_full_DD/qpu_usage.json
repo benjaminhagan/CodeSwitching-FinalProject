@@ -1,0 +1,57 @@
+{
+ "cs_nonft": {
+  "quantum_seconds": 6,
+  "created": "2026-12-17T11:53:00.369231Z",
+  "finished": "2026-12-17T11:53:13.289827Z"
+ },
+ "cs_ft": {
+  "quantum_seconds": 7,
+  "created": "2026-12-17T11:53:01.384626Z",
+  "finished": "2026-12-17T11:53:22.079721Z"
+ },
+ "cs_ft_revised": {
+  "quantum_seconds": 7,
+  "created": "2026-12-17T11:53:02.315618Z",
+  "finished": "2026-12-17T11:53:31.829095Z"
+ },
+ "msi_phys": {
+  "quantum_seconds": 5,
+  "created": "2026-12-17T11:53:02.996472Z",
+  "finished": "2026-12-17T11:53:16.592852Z"
+ },
+ "msi_phys_distilled": {
+  "quantum_seconds": 12,
+  "created": "2026-12-17T11:53:03.94784Z",
+  "finished": "2026-12-17T11:53:50.37139Z"
+ },
+ "msi_steane": {
+  "quantum_seconds": 5,
+  "created": "2026-12-17T11:53:04.448819Z",
+  "finished": "2026-12-17T11:53:25.302772Z"
+ },
+ "msi_steane_distill_then_inject": {
+  "quantum_seconds": 13,
+  "created": "2026-12-17T11:53:05.551046Z",
+  "finished": "2026-12-17T11:54:06.023514Z"
+ },
+ "cs_nonft:identity": {
+  "quantum_seconds": 4,
+  "created": "2026-12-17T11:53:06.033618Z",
+  "finished": "2026-12-17T11:53:37.872472Z"
+ },
+ "cs_ft:identity": {
+  "quantum_seconds": 5,
+  "created": "2026-12-17T11:53:06.486064Z",
+  "finished": "2026-12-17T11:53:34.636342Z"
+ },
+ "msi_phys:identity": {
+  "quantum_seconds": 4,
+  "created": "2026-12-17T11:53:06.914836Z",
+  "finished": "2026-12-17T11:53:39.820934Z"
+ },
+ "msi_steane:identity": {
+  "quantum_seconds": 4,
+  "created": "2026-12-17T11:53:07.378421Z",
+  "finished": "2026-12-17T11:53:53.344104Z"
+ }
+}

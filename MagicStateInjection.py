@@ -20,6 +20,11 @@ preparation alone, the identity baseline):
     (qubits 0-6)      |A_L> = H, T on the encoder's input      |A_L> = output of a 15-to-1 factory on Steane-encoded
                       qubit, then the encoder                  qubits, delivered noise-free (see "Modelling" below)
 
+A fifth circuit, steane_t_circuit(label, magic="distill_then_inject"), injects a *physically* distilled magic state:
+the 15-to-1 factory runs on bare qubits and its output is the encoder's input qubit (experiment "B"). The encoding
+happens after the distillation, so the encoder's O(p) error is not distilled: see the docstring of
+steane_distill_then_inject_magic_state.
+
 Use PHYSICAL_CODE (data_qubits=[0]) or STEANE (data_qubits=range(7)) for the tomography.
 
 The 15-to-1 factory (append_distillation) is the [[15,1,3]] Reed-Muller code (Library.reed_muller) in its compact
@@ -308,6 +313,22 @@ def steane_inject_magic_state(qc, block):
     _append_steane_encoder(qc, block)
 
 
+def steane_distill_then_inject_magic_state(qc, block, name="distill"):
+    """
+    |A_L> on a fresh Steane block from a physically distilled magic state ("distill, then inject"):
+    a 15-to-1 factory (append_distillation, registers <name>_*, ps_<name>) writes |A> onto the encoder's input qubit,
+    then the non-FT encoder runs. Shots the factory rejects are discarded by the tomography (register ps_<name>).
+
+    Distillation removes errors of the 15 input magic states only. The encoder comes afterwards and its O(p) faults
+    reach the logical state undistilled; the encoder, not the H, T magic state, dominates the error of
+    steane_inject_magic_state, so this cannot beat it by more than the input's (small) share. Inject-then-distill
+    (ft_magic_state) is the order that removes the encoder's error.
+    """
+    append_distillation(qc, block[STEANE_INPUT], name=name)
+    QuantumCircuit.barrier(qc)
+    _append_steane_encoder(qc, block)
+
+
 def _encoded(prepare) -> np.ndarray:
     """7-qubit state vector of the noise-free encoder applied to the one-qubit state made by `prepare` (gate names)."""
     qc = QuantumCircuit(7)
@@ -386,9 +407,11 @@ def steane_t_circuit(label="0", apply_t=True, magic=None, magic_readout="correct
     Logical T by magic-state injection on a Steane data block (circuit qubits 0-6), from the cardinal state `label`.
 
     Registers: data (7), magic (7), m (7 bits of the magic readout), and "purifier" (1) for a mixed delivered state.
-    magic: None                - non-FT: the magic block is made by steane_inject_magic_state, in this circuit
-           DistilledMagicState - FT: its output (e.g. ft_magic_state(noise_model)) is delivered noise-free
-           a number eps        - the twirled magic state with logical Z-error probability eps is delivered noise-free
+    magic: None                  - non-FT: the magic block is made by steane_inject_magic_state, in this circuit
+           "distill_then_inject" - the magic block is made by steane_distill_then_inject_magic_state, in this circuit
+                                   (physical 15-to-1, then the non-FT encoder; runs on hardware)
+           DistilledMagicState   - FT: its output (e.g. ft_magic_state(noise_model)) is delivered noise-free
+           a number eps          - the twirled magic state with logical Z-error probability eps is delivered noise-free
     magic_readout: "correct" (decoded, fault tolerant) or "raw" (bare parity; magic=None and magic_readout="raw" is the
            MSI circuit of the original Tomography_Demo.ipynb, gate for gate)
     apply_t=False returns the preparation alone (identity baseline), with the data, magic and m registers.
@@ -403,6 +426,11 @@ def steane_t_circuit(label="0", apply_t=True, magic=None, magic_readout="correct
     if magic is None:
         QuantumCircuit.barrier(qc)
         steane_inject_magic_state(qc, magic_block)
+    elif isinstance(magic, str):
+        if magic != "distill_then_inject":
+            raise ValueError(f"Unknown magic state source '{magic}'")
+        QuantumCircuit.barrier(qc)
+        steane_distill_then_inject_magic_state(qc, magic_block)
     else:
         error = magic.output_error if isinstance(magic, DistilledMagicState) else float(magic)
         purifier = None

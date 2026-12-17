@@ -516,3 +516,122 @@ class LogicalCircuitFT(QuantumCircuit):
                 decode(n=10, H=H)
 
         return logical_counts
+
+class LogicalCircuitFTRevised(LogicalCircuitFT):
+    """
+    Alternative fault-tolerant code switching: LogicalCircuitFT (left unchanged above) with two fixes to the
+    Steane -> [[10,1,2]] switch. See CS_FT_SWITCH_FIX.md for the bugs, the proofs and the single-fault analysis.
+
+    Fix 1: qubits 7-9 are put in |+> at the start of the switch. The [[10,1,2]] X stabilizers (e.g. XXXXIIIXII) act
+           on them, so without this the switched state is not a [[10,1,2]] codeword and the X checks of the flagged
+           switch back (get_logical_counts(totsteane_ps=True)) read at random.
+    Fix 2: the two auxiliary checks of the switch (the Steane Z stabilizers IZZIZZI, IIZZIZZ) are measured into a
+           new register c_aux instead of c_flag[0:2], where switch_tot_to_steane overwrites them. They catch an X
+           fault on a data qubit during the gauge rounds, which transversal T would turn into a logical S error.
+
+    Everything else (registers, encoding, gates, routing of t() to the nested switch_steane_to_tot) is inherited.
+    Count strings have one more field: "c_aux c_lm c_t c_flag c_det c_ev"; get_logical_counts rejects shots with a
+    nonzero c_aux under totsteane_ps or steanetot_ps and otherwise behaves as LogicalCircuitFT.get_logical_counts.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.aux_creg = ClassicalRegister(2, name='c_aux')
+        self.add_register(self.aux_creg)
+
+    def _prepare_tot_qubits(self):
+        #Fix 1: qubits 7-9 are |0> here (fresh, or reset by the flagged switch_tot_to_steane)
+        QuantumCircuit.h(self, self.qreg[7:])
+        self.barrier()
+
+    def switch_steane_to_tot(self):
+        if self.active_code != "steane":
+            raise ValueError("Currently in wrong active code for this operation")
+        self.active_code = "ten_one_two"
+        self._prepare_tot_qubits()
+
+        switching_ops = [
+            [0,1,2,3],
+            [1,2,4,5],
+            [2,3,5,6],
+        ]
+
+        def switch_gates(clbits):
+            for bit, support in zip(clbits, switching_ops):
+                with self.if_test((bit, 1)):
+                    QuantumCircuit.x(self, support)
+            self.barrier()
+
+        #Two rounds of gauge stabilizer measurements
+        self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
+
+        #Checks agreement between the two rounds
+        s1 = self.detect_creg[:3]
+        s2 = self.detect_creg[3:6]
+        agree = expr.equal(s1[0], s2[0])
+
+        for i in range(1, 3):
+            agree = expr.logic_and(agree,expr.equal(s1[i], s2[i]))
+
+        auxiliary_cbits = self.aux_creg[:]  #Fix 2
+        with self.if_test(agree) as else_:
+            self.measure_stabilizers(Lib.tot_subsystem_generators[4:], meas_cbits=auxiliary_cbits)
+            switch_gates(self.detect_creg[3:6])
+        with else_:
+            stabs = Lib.tot_gauge_generators + Lib.tot_subsystem_generators[4:6]
+            meas_cbits = self.detect_creg[6:] + auxiliary_cbits
+            self.measure_stabilizers(stabs, meas_cbits=meas_cbits)
+            switch_gates(self.detect_creg[6:])
+
+    def switch_steane_to_tot_ibm(self):
+        if self.active_code != "steane":
+            raise ValueError("Currently in wrong active code for this operation")
+        self.active_code = "ten_one_two"
+        self._prepare_tot_qubits()
+
+        switching_ops = [
+            [0, 1, 2, 3],
+            [1, 2, 4, 5],
+            [2, 3, 5, 6],
+        ]
+
+        # First two rounds of gauge measurements
+        self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
+
+        s1 = self.detect_creg[:3]
+        s2 = self.detect_creg[3:6]
+        s3 = self.detect_creg[6:9]
+
+        # Third round and subsystem checks (unconditional)
+        auxiliary_cbits = self.aux_creg[:]  #Fix 2
+        stabs = Lib.tot_gauge_generators + Lib.tot_subsystem_generators[4:6]
+        self.measure_stabilizers(stabs, meas_cbits=s3 + auxiliary_cbits)
+
+        # Check agreement between first two rounds
+        agree = expr.equal(s1[0], s2[0])
+        for i in range(1, 3):
+            agree = expr.logic_and(agree, expr.equal(s1[i], s2[i]))
+
+        # Flattened conditional corrections
+        for i, support in enumerate(switching_ops):
+            use_s2 = expr.logic_and(agree, expr.equal(s2[i], True))
+            use_s3 = expr.logic_and(expr.logic_not(agree), expr.equal(s3[i], True))
+            condition = expr.logic_or(use_s2, use_s3)
+
+            with self.if_test(condition):
+                QuantumCircuit.x(self, support)
+
+        self.barrier()
+
+    def get_logical_counts(self, counts: dict, decoding_type=None, measurement_basis='Z',
+                           max_weight_decoding=None, totsteane_ps=False, steanetot_ps=False):
+        #Removes the c_aux field (first in the key: last register added), rejecting on it under either post-selection
+        stripped = {}
+        for key, n in counts.items():
+            aux, rest = key.split(' ', 1)
+            if (totsteane_ps or steanetot_ps) and '1' in aux:
+                continue
+            stripped[rest] = stripped.get(rest, 0) + n
+        return super().get_logical_counts(stripped, decoding_type=decoding_type, measurement_basis=measurement_basis,
+                                          max_weight_decoding=max_weight_decoding, totsteane_ps=totsteane_ps,
+                                          steanetot_ps=steanetot_ps)
