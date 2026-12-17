@@ -229,8 +229,6 @@ class LogicalCircuitFT(QuantumCircuit):
 
         #Two rounds of gauge stabilizer measurements
         self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
-        # self.measure_tot_gauge(round=1)
-        # self.measure_tot_gauge(round=2)
 
         #Checks agreement between the two rounds
         s1 = self.detect_creg[:3]
@@ -250,6 +248,45 @@ class LogicalCircuitFT(QuantumCircuit):
             self.measure_stabilizers(stabs, meas_cbits=meas_cbits)
             switch_gates(self.detect_creg[6:])
 
+    #Need to use this method on QPU since it can't handle nested conditionals
+    def switch_steane_to_tot_ibm(self):
+        if self.active_code != "steane":
+            raise ValueError("Currently in wrong active code for this operation")
+        self.active_code = "ten_one_two"
+
+        switching_ops = [
+            [0, 1, 2, 3],
+            [1, 2, 4, 5],
+            [2, 3, 5, 6],
+        ]
+
+        # First two rounds of gauge measurements
+        self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
+
+        s1 = self.detect_creg[:3]
+        s2 = self.detect_creg[3:6]
+        s3 = self.detect_creg[6:9]
+
+        # Third round and subsystem checks (unconditional)
+        auxiliary_cbits = self.flag_creg[:2]
+        stabs = Lib.tot_gauge_generators + Lib.tot_subsystem_generators[4:6]
+        self.measure_stabilizers(stabs, meas_cbits=s3 + auxiliary_cbits)
+
+        # Check agreement between first two rounds
+        agree = expr.equal(s1[0], s2[0])
+        for i in range(1, 3):
+            agree = expr.logic_and(agree, expr.equal(s1[i], s2[i]))
+
+        # Flattened conditional corrections
+        for i, support in enumerate(switching_ops):
+            use_s2 = expr.logic_and(agree, expr.equal(s2[i], True))
+            use_s3 = expr.logic_and(expr.logic_not(agree), expr.equal(s3[i], True))
+            condition = expr.logic_or(use_s2, use_s3)
+
+            with self.if_test(condition):
+                super().x(support)
+
+        self.barrier()
 
 
     def switch_tot_to_steane(self):
