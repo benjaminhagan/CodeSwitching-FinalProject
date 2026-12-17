@@ -1,0 +1,22 @@
+{
+ "cs_nonft": {
+  "quantum_seconds": 5,
+  "created": "2026-12-17T21:45:13.801049Z",
+  "finished": "2026-12-17T21:46:18.14661Z"
+ },
+ "cs_ft_standard": {
+  "quantum_seconds": 6,
+  "created": "2026-12-17T21:45:14.647616Z",
+  "finished": "2026-12-17T21:46:22.102198Z"
+ },
+ "cs_nonft:identity": {
+  "quantum_seconds": 4,
+  "created": "2026-12-17T21:45:15.20852Z",
+  "finished": "2026-12-17T21:46:23.968451Z"
+ },
+ "cs_ft_standard:identity": {
+  "quantum_seconds": 6,
+  "created": "2026-12-17T21:45:15.96768Z",
+  "finished": "2026-12-17T21:46:27.290703Z"
+ }
+}

@@ -48,10 +48,11 @@ RUN_INFO = {
         "full, DD",
         "The same circuits and device qubits as 'full, no DD', with X-X dynamical decoupling added after "
         "transpilation."),
-    "20261217-113524_ibm_chicago_cs_nonft_ft_standard": (
+    "20261217-134505_ibm_chicago_cs_ibm_switch": (
         "CS rerun, no DD",
-        "Consistency check after the 2026-12-17 pulls: CS non-FT with the new cardinal-state initialization, and "
-        "the standard LogicalCircuitFT (stays in [[10,1,2]]) with its switch-only baseline."),
+        "Code switching with the current code (2026-12-17 12:52 pull: CodeSwitchingFT's switch_steane_to_tot_ibm "
+        "prepares qubits 7-9 itself): CS non-FT with cardinal-state initialization, and the standard "
+        "LogicalCircuitFT (stays in [[10,1,2]]) with its switch-only baseline."),
 }
 
 # Display order, names and colours of the protocols
@@ -184,7 +185,7 @@ def load_runs(runs_dir=RUNS_DIR, refresh=False):
 # The CS vs MSI comparison: each entry is taken from the most recent run that measured it with the current code.
 # Both runs: ibm_chicago, no dynamical decoupling, 4000 shots, optimization level 2, seed 11.
 MSI_RUN = "20261217-034922_ibm_chicago_full_noDD"
-CS_RUN = "20261217-113524_ibm_chicago_cs_nonft_ft_standard"
+CS_RUN = "20261217-134505_ibm_chicago_cs_ibm_switch"
 COMPARISON = {
     "cs_nonft": CS_RUN, "cs_ft_standard": CS_RUN,
     "msi_steane": MSI_RUN, "msi_steane_distill_then_inject": MSI_RUN, "msi_phys": MSI_RUN, "msi_phys_distilled": MSI_RUN,

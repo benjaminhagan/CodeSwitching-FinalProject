@@ -9,6 +9,9 @@ Protocols (PROTOCOLS; each also has an identity baseline: the same preparation w
                                     only 1/8 of the shots are kept (CS_FT_SWITCH_FIX.md, bug 1)
     cs_ft_revised                   the same with CodeSwitchingFT.LogicalCircuitFTRevised (both fixes of
                                     CS_FT_SWITCH_FIX.md), built with QPULogicalCircuitFTRevised
+    cs_ft_standard                  the standard procedure of LogicalCircuitFT as it is now: nested switch (with
+                                    qubits 7-9 prepared), output left in [[10,1,2]] and read out there; post-selected
+                                    with cs_ft_tot_postselect. Its baseline is the switch alone (no T)
     msi_phys                        T by magic-state injection on a bare qubit, |A> = H, T
     msi_phys_distilled              same, |A> from the 15-to-1 factory
     msi_steane                      logical T on the Steane code, non-FT injected |A_L>, decoded FT gadget
@@ -53,6 +56,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+from qiskit import QuantumCircuit
 from qiskit.circuit.library import IGate, TGate
 from qiskit.transpiler import generate_preset_pass_manager
 
@@ -76,15 +80,13 @@ FT_LABEL = {"0": "0", "1": "1", "+": "+", "-": "-", "r": "+i", "l": "-i"}
 #############################
 
 def cs_nonft_circuit(label, apply_t=True):
-    """Logical cardinal state in the Steane code (CodeSwitching.LogicalCircuit), then the code-switched T."""
+    """
+    Logical cardinal state in the Steane code (CodeSwitching.LogicalCircuit), then the code-switched T. The input is
+    prepared by LogicalCircuit.encode's cardinal initialization (a physical rotation of the encoded qubit before the
+    encoder), not by logical H / S gates after encoding.
+    """
     lc = LogicalCircuit()
-    lc.encode("steane", initial_state=1 if label in "1-" else 0)
-    if label in "+-rl":
-        lc.h()
-    if label == "r":
-        lc.s()
-    if label == "l":
-        lc.sdg()
+    lc.encode("steane", initial_state=FT_LABEL[label])
     if apply_t:
         lc.t()
     return lc
@@ -120,7 +122,7 @@ def cs_ft_circuit(label, apply_t=True, qpu=True, revised=False):
     lc = classes[qpu, revised]()
     lc.encode("steane", initial_state=FT_LABEL[label])
     if apply_t:
-        lc.t()
+        lc.t(stay_in_tot=False)   # T round trip, back to Steane (explicit: CodeSwitchingFT's default became True)
     return lc
 
 
@@ -150,6 +152,49 @@ def cs_ft_postselect(registers, circuit):
     return det[0:3] == det[3:6]
 
 
+class QPULogicalCircuitFTStandard(LogicalCircuitFT):
+    """
+    The standard LogicalCircuitFT procedure in a form IBM hardware runs: its nested switch_steane_to_tot (rejected by
+    IBM, error 1524: nested conditionals) is replaced by CodeSwitchingFT's flattened switch_steane_to_tot_ibm, which
+    prepares qubits 7-9 itself (reset, H) since the 2026-12-17 12:52 pull. t() keeps its defaults.
+    """
+
+    def switch_steane_to_tot(self):
+        self.switch_steane_to_tot_ibm()
+
+
+def cs_ft_standard_circuit(label, apply_t=True, qpu=True):
+    """
+    The standard FT code-switched T of CodeSwitchingFT.LogicalCircuitFT, unchanged: encode in Steane, then t() with its
+    defaults, i.e. the nested switch_steane_to_tot (qubits 7-9 reset and put in |+>) and stay_in_tot=True: the output
+    stays in the [[10,1,2]] code and is read out there. apply_t=False gives the switch alone (logical identity), the
+    baseline that isolates the transversal T layer. qpu=True (hardware): QPULogicalCircuitFTStandard.
+    """
+    lc = (QPULogicalCircuitFTStandard if qpu else LogicalCircuitFT)()
+    lc.encode("steane", initial_state=FT_LABEL[label])
+    if apply_t:
+        lc.t()
+    else:
+        lc.switch_steane_to_tot()
+    return lc
+
+
+def cs_ft_tot_postselect(registers, circuit):
+    """
+    Post-selection of a LogicalCircuitFT circuit that ends in the [[10,1,2]] code (one Steane -> [[10,1,2]] switch),
+    the rule of LogicalCircuitFT.get_logical_counts(counts, steanetot_ps=True):
+      c_t    - with lc.pre_T_check(): both checks must read 0
+      c_ev   - with a Z-basis input ("0" or "1"): the encoding verification must equal the input
+      c_flag - the switch's two auxiliary checks (c_flag[0:2], not overwritten: there is no switch back) must read 0
+    """
+    if getattr(circuit, "use_t_check", False) and "1" in registers["c_t"]:
+        return False
+    initial_state = getattr(circuit, "initial_state", None)
+    if initial_state is not None and registers["c_ev"] != initial_state:
+        return False
+    return "1" not in registers["c_flag"]
+
+
 @dataclass(frozen=True)
 class Protocol:
     name: str
@@ -164,6 +209,7 @@ class Protocol:
 _STEANE_TOMO = LogicalStateTomography(MSI.STEANE, data_qubits=range(7))
 _STEANE_FT_TOMO = LogicalStateTomography(MSI.STEANE, data_qubits=range(7), postselect=cs_ft_postselect)
 _PHYSICAL_TOMO = LogicalStateTomography(MSI.PHYSICAL_CODE, data_qubits=[0])
+_TOT_FT_TOMO = LogicalStateTomography(LogicalCode.ten_one_two(), data_qubits=range(10), postselect=cs_ft_tot_postselect)
 
 PROTOCOLS = {p.name: p for p in (
     Protocol("cs_nonft", "T by code switching (non-FT switches)", _STEANE_TOMO, cs_nonft_circuit),
@@ -171,6 +217,8 @@ PROTOCOLS = {p.name: p for p in (
              _STEANE_FT_TOMO, cs_ft_circuit),
     Protocol("cs_ft_revised", "T by FT code switching, revised implementation (flattened switch, post-selected)",
              _STEANE_FT_TOMO, lambda label, apply_t=True: cs_ft_circuit(label, apply_t=apply_t, revised=True)),
+    Protocol("cs_ft_standard", "T by FT code switching, standard LogicalCircuitFT (nested switch, stays in [[10,1,2]])",
+             _TOT_FT_TOMO, cs_ft_standard_circuit),
     Protocol("msi_phys", "T by injection on a bare qubit, |A> = H, T", _PHYSICAL_TOMO,
              lambda label, apply_t=True: MSI.physical_t_circuit(label, apply_t=apply_t)),
     Protocol("msi_phys_distilled", "T by injection on a bare qubit, |A> from 15-to-1", _PHYSICAL_TOMO,
@@ -184,7 +232,7 @@ PROTOCOLS = {p.name: p for p in (
 
 # Identity baselines: the preparation alone. Protocols that share a preparation share a baseline (the two cs_ft
 # versions encode identically and differ only in the switch).
-BASELINE_OF = {"cs_nonft": "cs_nonft", "cs_ft": "cs_ft", "cs_ft_revised": "cs_ft", "msi_phys": "msi_phys", "msi_phys_distilled": "msi_phys",
+BASELINE_OF = {"cs_nonft": "cs_nonft", "cs_ft": "cs_ft", "cs_ft_revised": "cs_ft", "cs_ft_standard": "cs_ft_standard", "msi_phys": "msi_phys", "msi_phys_distilled": "msi_phys",
                "msi_steane": "msi_steane", "msi_steane_distill_then_inject": "msi_steane"}
 
 
