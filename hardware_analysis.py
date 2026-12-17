@@ -28,19 +28,38 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from qiskit.circuit.library import IGate, TGate
+from qiskit.quantum_info import Statevector
 
 import hardware_tomography as HT
-from LogicalTomography import CARDINAL_STATES, DECODE_MODES, LOGICAL_PAULIS, pauli_transfer_matrix
+from LogicalTomography import CARDINAL_STATES, DECODE_MODES, LOGICAL_PAULIS, bloch_vector, pauli_transfer_matrix
 
 HERE = Path(__file__).resolve().parent
 RUNS_DIR = HERE / "hardware_runs"
 CACHE_NAME = "reconstruction.pkl"
+
+# Short label (used in tables and legends) and description of each known run, keyed by directory name. Runs not
+# listed here are labelled "DD (<timestamp>)" / "no DD (<timestamp>)".
+RUN_INFO = {
+    "20261217-034922_ibm_chicago_full_noDD": (
+        "full, no DD",
+        "Every protocol and baseline, no dynamical decoupling. CS non-FT inputs prepared with logical H/S gates "
+        "after encoding."),
+    "20261217-035222_ibm_chicago_full_DD": (
+        "full, DD",
+        "The same circuits and device qubits as 'full, no DD', with X-X dynamical decoupling added after "
+        "transpilation."),
+    "20261217-113524_ibm_chicago_cs_nonft_ft_standard": (
+        "CS rerun, no DD",
+        "Consistency check after the 2026-12-17 pulls: CS non-FT with the new cardinal-state initialization, and "
+        "the standard LogicalCircuitFT (stays in [[10,1,2]]) with its switch-only baseline."),
+}
 
 # Display order, names and colours of the protocols
 PROTOCOL_STYLE = {
     "cs_nonft":                       ("CS, non-FT",                    "Code switching", "#1f77b4"),
     "cs_ft":                          ("CS, FT (original)",             "Code switching", "#4a90d9"),
     "cs_ft_revised":                  ("CS, FT (revised)",              "Code switching", "#9ecae1"),
+    "cs_ft_standard":                 ("CS, FT",                        "Code switching", "#08519c"),
     "msi_steane":                     ("MSI, Steane",                   "Injection",      "#d62728"),
     "msi_steane_distill_then_inject": ("MSI, Steane, distill→inject",  "Injection",      "#ff9896"),
     "msi_phys":                       ("MSI, physical qubit",           "Physical",       "#2ca02c"),
@@ -49,6 +68,7 @@ PROTOCOL_STYLE = {
 BASELINE_STYLE = {
     "cs_nonft:identity":   ("Baseline: CS encode + readout",      "#7f7f7f"),
     "cs_ft:identity":      ("Baseline: CS-FT encode + readout",   "#a0a0a0"),
+    "cs_ft_standard:identity": ("Baseline: CS-FT switch only (no T)", "#8c8c8c"),
     "msi_steane:identity": ("Baseline: Steane encode + readout",  "#bcbcbc"),
     "msi_phys:identity":   ("Baseline: physical prep + readout",  "#d9d9d9"),
 }
@@ -86,6 +106,7 @@ class Run:
     counts: dict
     results: dict                    # {entry: {decode mode: ProcessTomographyResult}}
     usage: dict = field(default_factory=dict)
+    name: str = ""                   # display label; overrides RUN_INFO (used for the merged comparison dataset)
 
     @property
     def dd(self):
@@ -93,7 +114,15 @@ class Run:
 
     @property
     def label(self):
+        if self.name:
+            return self.name
+        if self.path.name in RUN_INFO:
+            return RUN_INFO[self.path.name][0]
         return f"{'DD' if self.dd else 'no DD'} ({self.path.name.split('_')[0]})"
+
+    @property
+    def description(self):
+        return RUN_INFO.get(self.path.name, ("", ""))[1]
 
     @property
     def qpu_seconds(self):
@@ -152,11 +181,89 @@ def load_runs(runs_dir=RUNS_DIR, refresh=False):
     return runs
 
 
+# The CS vs MSI comparison: each entry is taken from the most recent run that measured it with the current code.
+# Both runs: ibm_chicago, no dynamical decoupling, 4000 shots, optimization level 2, seed 11.
+MSI_RUN = "20261217-034922_ibm_chicago_full_noDD"
+CS_RUN = "20261217-113524_ibm_chicago_cs_nonft_ft_standard"
+COMPARISON = {
+    "cs_nonft": CS_RUN, "cs_ft_standard": CS_RUN,
+    "msi_steane": MSI_RUN, "msi_steane_distill_then_inject": MSI_RUN, "msi_phys": MSI_RUN, "msi_phys_distilled": MSI_RUN,
+    "cs_nonft:identity": CS_RUN, "cs_ft_standard:identity": CS_RUN,
+    "msi_steane:identity": MSI_RUN, "msi_phys:identity": MSI_RUN,
+}
+COMPARISON_LABEL = "ibm_chicago, no DD"
+
+
+def load_comparison(selection=COMPARISON, label=COMPARISON_LABEL, runs_dir=RUNS_DIR, refresh=False):
+    """
+    One Run holding the entries of `selection` ({entry: run directory}), each taken from its own hardware run.
+    The manifest keeps every entry's own metadata, plus "source" (directory), "submitted" and "calibration".
+    """
+    loaded = {d: load_run(Path(runs_dir) / d, refresh=refresh) for d in dict.fromkeys(selection.values())}
+    first = next(iter(loaded.values())).manifest
+    for d, run in loaded.items():
+        for key in ("backend", "shots", "labels", "bases", "optimization_level", "seed_transpiler"):
+            if run.manifest[key] != first[key]:
+                raise ValueError(f"{d}: {key} differs from the other runs; the comparison would not be matched")
+        if run.dd:
+            raise ValueError(f"{d} used dynamical decoupling; the comparison is for runs without it")
+    manifest = {k: first[k] for k in ("backend", "shots", "labels", "bases", "optimization_level", "seed_transpiler")}
+    manifest.update(dynamical_decoupling=None, entries={})
+    results, counts, usage = {}, {}, {}
+    for entry, d in selection.items():
+        run = loaded[d]
+        manifest["entries"][entry] = {**run.manifest["entries"][entry], "source": d,
+                                      "submitted": run.manifest["created"],
+                                      "calibration": run.manifest.get("calibration")}
+        results[entry], counts[entry] = run.results[entry], run.counts[entry]
+        if entry in run.usage:
+            usage[entry] = run.usage[entry]
+    return Run(Path(runs_dir) / "comparison", manifest, counts, results, usage, name=label)
+
+
+def sources_table(run):
+    """Per entry of a (comparison) run: the hardware run it comes from, its calibration and its cost."""
+    rows = []
+    for entry in [e for e in ENTRY_ORDER if e in run.manifest["entries"]]:
+        info = run.manifest["entries"][entry]
+        rows.append({"protocol / baseline": entry_name(entry), "hardware run": info.get("source", run.path.name),
+                     "submitted": info.get("submitted"), "calibration": info.get("calibration"),
+                     "device qubits": len(info["layout"]), "2q gates": max(info["two_qubit_gates"]),
+                     "depth": max(info["depth"]), "measurements": max(info["measurements"]),
+                     "QPU s": run.usage.get(entry, {}).get("quantum_seconds"), "job id": info["job_id"]})
+    return pd.DataFrame(rows).set_index("protocol / baseline")
+
+
+def comparison_table(df, decode="correct"):
+    """
+    One row per protocol (T gates first, then baselines): F_avg in the chosen decode mode and in the best mode,
+    shots kept, error anatomy and device cost.
+    """
+    d = df[df.decode == decode].set_index("entry")
+    preference = {"correct": 0, "raw": 1, "detect": 2}   # among equal fidelities (no checks), report "correct"
+    best = (df[df.F_avg.notna()].assign(_p=df.decode.map(preference), _f=df.F_avg.round(6))
+            .sort_values(["_f", "_p"], ascending=[False, True]).drop_duplicates("entry").set_index("entry"))
+    rows = []
+    for entry in [e for e in ENTRY_ORDER if e in d.index]:
+        r, b = d.loc[entry], best.loc[entry]
+        rows.append({"protocol": entry_name(entry), "family": r.family,
+                     f"F_avg ({decode})": f"{r.F_avg:.3f} ± {r.F_avg_err:.3f}", f"kept ({decode})": f"{r.acceptance:.0%}",
+                     "best F_avg": f"{b.F_avg:.3f} ± {b.F_avg_err:.3f}", "best decode": b.decode,
+                     "kept (best)": f"{b.acceptance:.0%}",
+                     "XY contrast": round(r.xy_contrast, 3), "Z preserved": round(r.z_preservation, 3),
+                     "rotation (°)": round(r.rotation_deg, 0),
+                     "F_avg, phase error removed": round(r.F_avg_phase_corrected, 3),
+                     "2q gates": int(r.two_qubit_gates), "depth": int(r.depth), "qubits": int(r.qubits)})
+    return pd.DataFrame(rows).set_index("protocol")
+
+
 def runs_table(runs):
     rows = []
     for label, run in runs.items():
         m = run.manifest
-        rows.append({"run": label, "directory": run.path.name, "backend": m["backend"], "submitted": m["created"],
+        rows.append({"run": label, "what it is": run.description, "protocols": ", ".join(
+                         e for e in m["entries"] if not is_identity(e)),
+                     "directory": run.path.name, "backend": m["backend"], "submitted": m["created"],
                      "calibration": m.get("calibration"), "dynamical decoupling": m.get("dynamical_decoupling") or "off",
                      "jobs": len(m["entries"]), "circuits": sum(len(e["order"]) for e in m["entries"].values()),
                      "shots / circuit": m["shots"], "QPU seconds": run.qpu_seconds})
@@ -174,6 +281,26 @@ def xy_block_summary(ptm):
     contrast = float(np.sqrt(abs(np.linalg.det(xy))))
     angle = float(np.degrees(np.arctan2(xy[1, 0] - xy[0, 1], xy[0, 0] + xy[1, 1])))
     return contrast, angle, float(R[2, 2])
+
+
+_RZ_GRID = np.radians(np.arange(-180, 180, 0.25))
+_RZ_PTMS = None
+
+
+def phase_corrected(ptm, entry):
+    """
+    (F_avg, correction in degrees) after the best logical Z rotation is appended to the measured process: the
+    fidelity the protocol would reach if its coherent phase error were removed. A diagnostic of how much of the error
+    is a systematic phase (in principle calibratable) rather than dephasing; not an achievable fidelity, since an
+    arbitrary logical Z rotation is itself non-Clifford.
+    """
+    global _RZ_PTMS
+    if _RZ_PTMS is None:
+        from qiskit.circuit.library import RZGate
+        _RZ_PTMS = np.array([pauli_transfer_matrix(RZGate(t)) for t in _RZ_GRID])
+    F_process = np.einsum("ij,kil,lj->k", ideal_ptm(entry), _RZ_PTMS, np.asarray(ptm)) / 4
+    k = int(np.argmax(F_process))
+    return (2 * float(F_process[k]) + 1) / 3, float(np.degrees(_RZ_GRID[k]))
 
 
 def figures_of_merit(runs):
@@ -209,6 +336,8 @@ def figures_of_merit(runs):
                            kept_shots=acceptance * run.manifest["shots"], linearity_chi2=r.linearity_chi2[0],
                            xy_contrast=contrast, rotation_deg=angle, z_preservation=z,
                            nonunital=float(np.linalg.norm(r.ptm[1:, 0])),
+                           F_avg_phase_corrected=phase_corrected(r.ptm, entry)[0],
+                           phase_error_deg=-phase_corrected(r.ptm, entry)[1],
                            two_qubit_gates=max(info["two_qubit_gates"]), depth=max(info["depth"]),
                            measurements=max(info["measurements"]), qubits=len(info["layout"]),
                            qpu_seconds=run.usage.get(entry, {}).get("quantum_seconds"))
@@ -224,6 +353,19 @@ def figures_of_merit(runs):
     df = pd.DataFrame(rows)
     df["order"] = df["entry"].map({e: i for i, e in enumerate(ENTRY_ORDER)})
     return df.sort_values(["order", "run", "decode"]).drop(columns="order").reset_index(drop=True)
+
+
+def input_fidelities(runs, entry, decode="correct"):
+    """Runs x cardinal inputs: fidelity of each output state with the ideal output (T or identity applied)."""
+    gate = IGate() if is_identity(entry) else TGate()
+    rows = {}
+    for label, run in runs.items():
+        if entry not in run.results:
+            continue
+        r = run.results[entry][decode]
+        rows[label] = {CARDINAL_NAME[l]: (1 + float(np.dot(st.bloch, bloch_vector(Statevector.from_label(l).evolve(gate))))) / 2
+                       for l, st in r.states.items()}
+    return pd.DataFrame(rows).T
 
 
 def headline_table(df, decode="correct", metric="F_avg"):
@@ -418,11 +560,19 @@ def fig_error_anatomy(df, decode="correct"):
 
 
 def fig_dd_effect(df, decode="correct", metric="F_avg"):
-    """Change of a figure of merit with dynamical decoupling (DD run minus no-DD run), with combined errors."""
+    """
+    Change of a figure of merit with dynamical decoupling (DD run minus no-DD run), with combined errors.
+    The DD run is compared with the no-DD run that shares the most entries with it (the run submitted with it, on
+    the same device qubits), not with later partial runs.
+    """
     d = df[df.decode == decode]
     on, off = d[d.dd], d[~d.dd]
     if on.empty or off.empty:
         raise ValueError("needs one run with and one without dynamical decoupling")
+    on_run = on.run.iloc[-1]
+    on = on[on.run == on_run]
+    shared = {run: len(set(g.entry) & set(on.entry)) for run, g in off.groupby("run")}
+    off = off[off.run == max(shared, key=shared.get)]
     on = on.drop_duplicates("entry", keep="last").set_index("entry")
     off = off.drop_duplicates("entry", keep="last").set_index("entry")
     entries = [e for e in ENTRY_ORDER if e in on.index and e in off.index]
@@ -545,3 +695,184 @@ def explorer(runs):
         w.observe(show, names="value")
     show()
     return W.VBox([W.HBox([run_w, entry_w]), mode_w, W.HBox([label_w, basis_w]), out])
+
+
+##############################
+##### Circuit diagrams   #####
+##############################
+
+FIGURES_DIR = HERE / "figures" / "circuits"
+MSI_PROTOCOLS = ("msi_phys", "msi_phys_distilled", "msi_steane", "msi_steane_distill_then_inject")
+
+
+def experiment_circuit(protocol, label="+", basis="X", identity=False):
+    """
+    The circuit of one hardware experiment before transpilation: the preparation of the cardinal input `label`, the
+    protocol (or nothing, for the identity baseline) and the logical `basis` readout into register "tomo". It is
+    built by hardware_tomography.logical_circuits, the function submit() transpiled and sent.
+    """
+    return HT.logical_circuits(HT.PROTOCOLS[protocol], identity, (label,), (basis,))[(label, basis)]
+
+
+def source_check(runs):
+    """Per run: the circuit source files changed since it was submitted (empty = the diagrams are what ran)."""
+    current = {f: HT._sha256(HT._HERE / f) for f in HT.SOURCE_FILES if (HT._HERE / f).exists()}
+    rows = []
+    for label, run in runs.items():
+        changed = [f for f, h in run.manifest.get("source_sha256", {}).items() if current.get(f) != h]
+        rows.append({"run": label, "source files changed since submission": ", ".join(changed) or "none"})
+    return pd.DataFrame(rows).set_index("run")
+
+
+def draw(circuit, fold=60, scale=0.7, title=None, filename=None, style="iqp"):
+    """
+    Matplotlib diagram of a circuit (Qiskit's mpl drawer). fold: gates per row before wrapping (-1: no wrapping).
+    filename: also saved as figures/circuits/<filename>.pdf (vector, for the write-up) and .png.
+    """
+    fig = circuit.draw("mpl", fold=fold, scale=scale, style=style)
+    if title:
+        fig.axes[0].set_title(title, loc="left", fontsize=13)
+    if filename:
+        FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+        for ext in ("pdf", "png"):
+            fig.savefig(FIGURES_DIR / f"{filename}.{ext}", bbox_inches="tight", dpi=200)
+    return fig
+
+
+def _msi():
+    import MagicStateInjection as MSI
+    return MSI
+
+
+def injection_gadget(dagger=False):
+    """The injection gadget alone: |A> = H, T on the ancilla, then MSI.inject_t (CNOT, measure, conditional S)."""
+    from qiskit import AncillaRegister, ClassicalRegister, QuantumCircuit, QuantumRegister
+    MSI = _msi()
+    q, a, c = QuantumRegister(1, "ψ"), AncillaRegister(1, "a"), ClassicalRegister(1, "m")
+    qc = QuantumCircuit(q, a, c)
+    MSI.prepare_magic_state(qc, a[0])
+    QuantumCircuit.barrier(qc)
+    MSI.inject_t(qc, q[0], a[0], c[0], dagger=dagger)
+    return qc
+
+
+def distillation_factory():
+    """The 15-to-1 factory alone (MSI.append_distillation): 4 check qubits, 1 injection qubit, output qubit 'out'."""
+    from qiskit import QuantumCircuit, QuantumRegister
+    out = QuantumRegister(1, "out")
+    qc = QuantumCircuit(out)
+    _msi().append_distillation(qc, out[0])
+    return qc
+
+
+def steane_encoder():
+    """The (non-fault-tolerant) Steane encoder of the injection protocols; its input state sits on qubit STEANE_INPUT."""
+    from qiskit import QuantumCircuit, QuantumRegister
+    MSI = _msi()
+    block = QuantumRegister(7, "q")
+    qc = QuantumCircuit(block)
+    MSI._append_steane_encoder(qc, block)
+    return qc
+
+
+def steane_magic_state():
+    """Non-FT logical magic state |A_L>: H, T on the encoder's input qubit, then the encoder."""
+    from qiskit import QuantumCircuit, QuantumRegister
+    block = QuantumRegister(7, "magic")
+    qc = QuantumCircuit(block)
+    _msi().steane_inject_magic_state(qc, block)
+    return qc
+
+
+def steane_t_gadget():
+    """Logical T gadget: transversal CNOT data -> magic, transversal Z readout, decoded logical S (transversal S^dagger)."""
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    data, magic, m = QuantumRegister(7, "data"), QuantumRegister(7, "magic"), ClassicalRegister(7, "m")
+    qc = QuantumCircuit(data, magic, m)
+    _msi().steane_t_gadget(qc, data, magic, m)
+    return qc
+
+
+def distillation_schedule():
+    """
+    The 15 rounds of the factory: round k rotates by exp(+i pi/8 Z_out Z_checks(c)) for the k-th Gray-code column c,
+    which is the image of T^dagger on Reed-Muller code qubit q (the column of q in the X-check matrix). Moving from one
+    column to the next takes one CNOT (the check whose bit changes) onto the output.
+    """
+    MSI = _msi()
+    columns = MSI._gray_code_columns()
+    rows, previous = [], np.zeros(4, dtype=np.uint8)
+    for k, c in enumerate(columns, start=1):
+        q = int(next(j for j in range(15) if np.array_equal(MSI.RM15_X_CHECKS[:, j], c)))
+        toggled = [int(i) for i in np.flatnonzero(c != previous)]
+        rows.append({"round": k, "column c (checks 0-3)": "".join(map(str, c)),
+                     "CNOT onto output from": ", ".join(f"check {i}" for i in toggled),
+                     "Reed-Muller code qubit": q,
+                     "rotation": "exp(+iπ/8 · Z_out" + "".join(f" Z_chk{i}" for i in np.flatnonzero(c)) + ")"})
+        previous = c
+    rows.append({"round": "end", "column c (checks 0-3)": "",
+                 "CNOT onto output from": ", ".join(f"check {i}" for i in np.flatnonzero(previous)) + " (undo frame)",
+                 "Reed-Muller code qubit": "", "rotation": "H on checks, measure: accept iff all 0"})
+    return pd.DataFrame(rows).set_index("round")
+
+
+def circuit_viewer(protocols=None):
+    """ipywidgets viewer: any protocol (or its identity baseline), input and readout, drawn as it was submitted."""
+    import ipywidgets as W
+    import matplotlib.pyplot as plt
+    from IPython.display import display
+
+    names = protocols or list(HT.PROTOCOLS)
+    protocol_w = W.Dropdown(options=[(entry_name(p), p) for p in names], description="protocol",
+                            layout=W.Layout(width="420px"))
+    label_w = W.Dropdown(options=[(CARDINAL_NAME[c], c) for c in CARDINAL_STATES], value="+", description="input")
+    basis_w = W.ToggleButtons(options=list(LOGICAL_PAULIS), value="X", description="readout")
+    identity_w = W.Checkbox(value=False, description="identity baseline (no T)")
+    fold_w = W.IntSlider(value=60, min=20, max=200, step=10, description="gates/row")
+    out = W.Output()
+
+    def show(*_):
+        out.clear_output(wait=True)
+        with out:
+            qc = experiment_circuit(protocol_w.value, label_w.value, basis_w.value, identity_w.value)
+            counts = qc.count_ops()
+            print(f"{qc.num_qubits} qubits, depth {qc.depth()}, "
+                  + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()) if k != "barrier"))
+            fig = draw(qc, fold=fold_w.value)
+            display(fig)
+            plt.close(fig)
+
+    for w in (protocol_w, label_w, basis_w, identity_w, fold_w):
+        w.observe(show, names="value")
+    show()
+    return W.VBox([W.HBox([protocol_w, identity_w]), W.HBox([label_w, basis_w]), fold_w, out])
+
+
+def circuit_resources(runs, protocols=MSI_PROTOCOLS, label="+", basis="X"):
+    """
+    Size of each experiment before transpilation (one input and readout; the protocol part is the same for all) and
+    after transpilation to the device (largest of the 18 tomography circuits, from the most recent run with it).
+    """
+    rows = []
+    for p in protocols:
+        run = next(r for r in reversed(list(runs.values())) if p in r.manifest["entries"])   # most recent run with p
+        qc = experiment_circuit(p, label, basis)
+        ops = qc.count_ops()
+
+        def count(circuit, names):
+            total = 0
+            for instruction in circuit.data:
+                if instruction.operation.name == "if_else":
+                    total += sum(count(b, names) for b in instruction.operation.blocks if b is not None)
+                elif instruction.operation.name in names:
+                    total += 1
+            return total
+
+        info = run.manifest["entries"][p]
+        rows.append({"protocol": entry_name(p), "qubits": qc.num_qubits,
+                     "T/T† gates": count(qc, {"t", "tdg"}), "CCZ": count(qc, {"ccz"}),
+                     "measurements": ops.get("measure", 0),
+                     "conditional blocks": ops.get("if_else", 0), "resets": ops.get("reset", 0), "depth": qc.depth(),
+                     "device: qubits": len(info["layout"]), "device: 2q gates": max(info["two_qubit_gates"]),
+                     "device: depth": max(info["depth"])})
+    return pd.DataFrame(rows).set_index("protocol")
