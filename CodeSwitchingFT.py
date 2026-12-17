@@ -55,15 +55,17 @@ class LogicalCircuitFT(QuantumCircuit):
         self.initial_state = None
         self.use_t_check = False
 
-    def cardinal_initialization(self, initial_state):
+    def cardinal_initialization(self, initial_state, verification=True):
         #Rotates central physical qubit that the encoding encodes
         state_bit = 6 if self.active_code == "steane" else 7
         match initial_state:
             case '0':
-                self.initial_state = '0'
+                if verification:
+                    self.initial_state = '0'
             case '1':
                 super().x(self.qreg[state_bit])
-                self.initial_state = '1'
+                if verification:
+                    self.initial_state = '1'
             case '+':
                 super().h(self.qreg[state_bit])
             case '-':
@@ -92,7 +94,7 @@ class LogicalCircuitFT(QuantumCircuit):
         else:
             raise ValueError("Not a valid code name")
 
-        self.cardinal_initialization(initial_state)
+        self.cardinal_initialization(initial_state, verification=verification)
         self.append(encoding_gate, qubit_map)
         self.barrier()
         if initial_state == 1:
@@ -226,6 +228,10 @@ class LogicalCircuitFT(QuantumCircuit):
                 with self.if_test((bit, 1)):
                     super(LogicalCircuitFT, self).x(support)
             self.barrier()
+
+        self.reset(self.qreg[7:])
+        super().h(self.qreg[7:])
+        self.barrier()
 
         #Two rounds of gauge stabilizer measurements
         self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
@@ -379,7 +385,7 @@ class LogicalCircuitFT(QuantumCircuit):
         
         self.barrier()
 
-    def t(self, stay_in_tot=False):
+    def t(self, stay_in_tot=True):
         if self.active_code == "steane":
             self.switch_steane_to_tot()
 
@@ -392,7 +398,7 @@ class LogicalCircuitFT(QuantumCircuit):
             self.switch_tot_to_steane()
             self.barrier()
 
-    def tdg(self, stay_in_tot=False):
+    def tdg(self, stay_in_tot=True):
         if self.active_code == "steane":
             self.switch_steane_to_tot()
 
