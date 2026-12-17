@@ -46,7 +46,29 @@ class LogicalCircuit(QuantumCircuit):
 
         self.active_code = None
 
-    def encode(self, code_name="steane", initial_state=0):
+    def cardinal_initialization(self, initial_state):
+        #Rotates central physical qubit that the encoding encodes
+        state_bit = 6 if self.active_code == "steane" else 7
+        match initial_state:
+            case '0':
+                pass
+            case '1':
+                super().x(self.qreg[state_bit])
+            case '+':
+                super().h(self.qreg[state_bit])
+            case '-':
+                super().x(self.qreg[state_bit])
+                super().h(self.qreg[state_bit])
+            case '+i':
+                super().h(self.qreg[state_bit])
+                super().s(self.qreg[state_bit])
+            case '-i':
+                super().h(self.qreg[state_bit])
+                super().sdg(self.qreg[state_bit])
+            case _:
+                raise ValueError("Not a valid initialization state")
+
+    def encode(self, code_name="steane", initial_state='0'):
         if code_name == "tot" or code_name == "ten_one_two":
             self.active_code = "ten_one_two"
             encoding_gate, qubit_map, XL_gate = self.tot_enc_gate, self.tot_qubit_map, self.tot_XL
@@ -56,6 +78,7 @@ class LogicalCircuit(QuantumCircuit):
         else:
             raise ValueError("Not a valid code name")
 
+        self.cardinal_initialization(initial_state)
         self.append(encoding_gate, qubit_map)
         self.barrier()
         if initial_state == 1:
