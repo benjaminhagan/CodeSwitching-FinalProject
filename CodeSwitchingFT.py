@@ -229,6 +229,7 @@ class LogicalCircuitFT(QuantumCircuit):
                     super(LogicalCircuitFT, self).x(support)
             self.barrier()
 
+        #Prepare auxiliary qubits
         self.reset(self.qreg[7:])
         super().h(self.qreg[7:])
         self.barrier()
@@ -265,6 +266,11 @@ class LogicalCircuitFT(QuantumCircuit):
             [1, 2, 4, 5],
             [2, 3, 5, 6],
         ]
+
+        #Prepare auxiliary qubits
+        self.reset(self.qreg[7:])
+        super().h(self.qreg[7:])
+        self.barrier()
 
         # First two rounds of gauge measurements
         self.measure_stabilizers(Lib.tot_gauge_generators + Lib.tot_gauge_generators)
