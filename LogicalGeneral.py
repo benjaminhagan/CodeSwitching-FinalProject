@@ -1,3 +1,5 @@
+###### CODE FROM OPEN SOURCE LOGICALQ ###########################
+
 import copy
 import numpy as np
 
